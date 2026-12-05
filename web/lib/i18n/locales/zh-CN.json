@@ -2385,6 +2385,10 @@
     "inviteCopyCode": "复制邀请码",
     "inviteCopyLink": "复制邀请链接",
     "inviteStats": "已邀请 {n} 人 · 剩 {m} 个名额",
-    "inviteGrantedShort": "邀请已到账 {n} 积分"
+    "inviteGrantedShort": "邀请已到账 {n} 积分",
+    "newCommitBadge": "有新提交",
+    "githubLatest": "GitHub 最新",
+    "viewOnGithub": "前往 GitHub",
+    "upgradeCmdHint": "升级命令（自动保留账号与数据卷）"
   }
 }

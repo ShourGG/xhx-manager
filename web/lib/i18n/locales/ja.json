@@ -2621,6 +2621,10 @@
     "inviteCopyCode": "招待コードをコピー",
     "inviteCopyLink": "招待リンクをコピー",
     "inviteStats": "招待 {n} 人 · 残り {m} 枠",
-    "inviteGrantedShort": "招待で {n} ポイント獲得"
+    "inviteGrantedShort": "招待で {n} ポイント獲得",
+    "newCommitBadge": "新しいコミット",
+    "githubLatest": "GitHub 最新版",
+    "viewOnGithub": "GitHub で見る",
+    "upgradeCmdHint": "更新コマンド（アカウントとデータは保持されます）"
   }
 }

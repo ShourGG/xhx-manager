@@ -33,7 +33,10 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.2.0'
+GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
+GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
+GIT_SHA = _env('XHX_GIT_SHA', '')
 
 PORT = _env_int('WB_MANAGER_PORT', 7864)
 HOST = _env('WB_MANAGER_HOST', '0.0.0.0')

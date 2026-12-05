@@ -67,6 +67,7 @@ import type {
   UsageHourPoint,
   UsagePoint,
   UserItem,
+  VersionCheckInfo,
 } from './types';
 
 export const http = axios.create({
@@ -537,7 +538,10 @@ export type {Account};
 /* ── 系统设置（网关 CORS）──────────────────────────────── */
 export const systemApi = {
   /** 服务名与运行版本（后端为准） */
-  sysinfo: () => get<{service: string; version: string}>('/api/sysinfo'),
+  sysinfo: () => get<{service: string; version: string; commit?: string; repo_url?: string}>('/api/sysinfo'),
+  /** 检测 GitHub 最新版本标签与 main 分支最新提交 */
+  versionCheck: (force = false) =>
+    get<VersionCheckInfo>('/api/version-check', force ? {force: 1} : undefined),
   /** 网关数据面 CORS（issue #445）：给浏览器里的前端页面直连 `/v1` 用 */
   gatewayCors: () => get<GatewayCors>('/api/settings/gateway-cors'),
   saveGatewayCors: (body: Partial<Pick<GatewayCors, 'enabled' | 'origins' | 'max_age'>>) =>

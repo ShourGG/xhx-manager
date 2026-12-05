@@ -2621,6 +2621,10 @@
     "inviteCopyCode": "초대 코드 복사",
     "inviteCopyLink": "초대 링크 복사",
     "inviteStats": "{n}명 초대 · {m}명 남음",
-    "inviteGrantedShort": "초대로 {n} 포인트 획득"
+    "inviteGrantedShort": "초대로 {n} 포인트 획득",
+    "newCommitBadge": "새 커밋",
+    "githubLatest": "GitHub 최신 버전",
+    "viewOnGithub": "GitHub에서 보기",
+    "upgradeCmdHint": "업그레이드 명령어 (계정 및 데이터 볼륨 유지)"
   }
 }

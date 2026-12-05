@@ -46,6 +46,7 @@ import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {XhxSettingsPanel} from '@/components/common/settings/XhxSettingsPanel';
+import {VersionStatusCard} from '@/components/common/layout/VersionBadge';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
@@ -443,7 +444,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         </TabsContent>
 
         {/* ═══ 关于 ═══ */}
-        <TabsContent value="about" className="mt-4">
+        <TabsContent value="about" className="mt-4 space-y-4">
+          <VersionStatusCard />
           <div className="rounded-[20px] bg-muted p-5 text-xs leading-6 text-muted-foreground">
             <div className="mb-2 flex items-center gap-2 text-sm font-medium text-foreground">
               <SettingsIcon className="h-4 w-4" />

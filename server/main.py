@@ -22,7 +22,7 @@ from .routers import (
     playground, pgsync as pgsync_router, redpackets, responses, security as security_router,
     settings, stats, tap as tap_router, tokens, upstreams,
 )
-from .services import dbmaintenance, gatewaycors, pgsync, xhxtasks
+from .services import dbmaintenance, gatewaycors, pgsync, versioncheck, xhxtasks
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
 # 一旦出现 emoji（账号昵称就可能带）就会抛 UnicodeEncodeError —— 与「成长任务」
@@ -592,10 +592,20 @@ async def cache_headers(request: Request, call_next):
 @app.get('/api/sysinfo')
 def sysinfo(user: dict = Depends(security.current_user)) -> dict:
     """服务信息。需要登录 —— 路径类信息不应对未认证访问者暴露。"""
+    sha = versioncheck.local_commit()
     return {
         'service': 'xhx-manager',
         'version': app.version,
+        'commit': sha[:7] if sha else '',
+        'repo_url': f'https://github.com/{config.GITHUB_REPO}',
     }
+
+
+@app.get('/api/version-check')
+async def check_version(force: bool = False,
+                        user: dict = Depends(security.current_user)) -> dict:
+    """对比当前运行版本与 GitHub 仓库最新标签 / main 分支最新提交（带内存缓存）。"""
+    return await versioncheck.check(force=bool(force))
 
 
 # ── 静态前端（Next.js 静态导出）────────────────────────
