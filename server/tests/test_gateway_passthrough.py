@@ -135,8 +135,10 @@ class GatewayPassthroughTest(unittest.TestCase):
         #   · services/tap.py：抓包（Trace Tap）只**读**流式响应，把分片的
         #     tool_calls 参数按 index 拼回完整调用供界面回放；它不改写、不转发，
         #     也不在请求路径上产生任何副作用（写入失败只丢一条证据）。
+        #   · services/rescue.py：上游适配层在命中 100041 审核误报后的出站请求脱敏，
+        #     对历史 assistant.tool_calls 参数做无损术语标准化，不触碰响应流透传热路径。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/xhxupstream.py',
-                 'services/tap.py'}
+                 'services/tap.py', 'services/rescue.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         hits = []
         for f in root.rglob('*.py'):
