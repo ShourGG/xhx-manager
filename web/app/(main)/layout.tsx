@@ -5,6 +5,7 @@ import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
 import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
+import {VersionBadge} from '@/components/common/layout/VersionBadge';
 import {RealmProvider} from '@/lib/realm-context';
 import {useAuth} from '@/lib/auth-context';
 
@@ -31,8 +32,9 @@ export default function MainLayout({
           <div className="@container/main flex flex-1 flex-col gap-2">
             <div className="flex min-h-0 flex-1 flex-col px-4 pt-12 py-8 sm:px-6 md:px-8 lg:px-12">
               <div className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col gap-4 pb-24 md:gap-6">
-                {/* 命令面板（⌘K）与语言切换固定在右上角：每一页都能用到。 */}
+                {/* 版本提醒、命令面板（⌘K）与语言切换固定在右上角：每一页都能用到。 */}
                 <div className="flex flex-wrap items-center justify-end gap-2">
+                  <VersionBadge />
                   <CommandPalette />
                   <LanguageToggle />
                 </div>

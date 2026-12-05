@@ -396,6 +396,24 @@ export interface ApiKey {
  *   · ccswitch → `app_type` + `settings_config`
  *   · zcode    → `provider`（片段，含 providerRule 与 providerModelRules）
  */
+export interface VersionCheckInfo {
+  current_version: string;
+  current_commit: string;
+  latest_version: string;
+  latest_tag: string;
+  latest_commit: string;
+  commit_message: string;
+  commit_at: string;
+  has_update: boolean;
+  update_kind: 'version' | 'commit' | null;
+  repo: string;
+  repo_url: string;
+  release_url: string;
+  checked: boolean;
+  checked_at: number;
+  error: string;
+}
+
 export interface KeyExportResult {
   client: 'ccswitch' | 'zcode';
   /** 面板对外地址 + /v1，客户端实际要填的 base URL */

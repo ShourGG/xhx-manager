@@ -2621,6 +2621,10 @@
     "inviteCopyCode": "複製邀請碼",
     "inviteCopyLink": "複製邀請連結",
     "inviteStats": "已邀請 {n} 人 · 剩 {m} 個名額",
-    "inviteGrantedShort": "邀請已到帳 {n} 積分"
+    "inviteGrantedShort": "邀請已到帳 {n} 積分",
+    "newCommitBadge": "有新提交",
+    "githubLatest": "GitHub 最新",
+    "viewOnGithub": "前往 GitHub",
+    "upgradeCmdHint": "升級命令（自動保留帳號與資料卷）"
   }
 }

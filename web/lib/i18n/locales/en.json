@@ -2648,6 +2648,10 @@
     "inviteCopyCode": "Copy invite code",
     "inviteCopyLink": "Copy invite link",
     "inviteStats": "{n} invited · {m} slots left",
-    "inviteGrantedShort": "{n} points earned from invites"
+    "inviteGrantedShort": "{n} points earned from invites",
+    "newCommitBadge": "New commit",
+    "githubLatest": "Latest on GitHub",
+    "viewOnGithub": "View on GitHub",
+    "upgradeCmdHint": "Upgrade command (accounts and data volume preserved)"
   }
 }

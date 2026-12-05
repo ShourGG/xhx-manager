@@ -25,13 +25,15 @@ RUN rm -rf out .next \
 # ── 2) 运行时 ─────────────────────────────────────────────────────────
 FROM python:3.12-alpine
 ARG PIP_INDEX_URL=""
+ARG GIT_SHA=""
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai \
     WB_MANAGER_HOST=0.0.0.0 \
     WB_MANAGER_PORT=7864 \
     WB_DATA_DIR=/app/data \
-    WB_STATIC_DIR=/app/web/out
+    WB_STATIC_DIR=/app/web/out \
+    XHX_GIT_SHA=$GIT_SHA
 RUN apk add --no-cache curl ca-certificates tzdata
 WORKDIR /app
 COPY server/requirements.txt /app/server/requirements.txt
