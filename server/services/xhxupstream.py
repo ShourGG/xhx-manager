@@ -1,0 +1,816 @@
+"""进程内 OpenAI 兼容上游：把网关的 `/v1/chat/completions` 落到小浣熊账号池上。
+
+为什么是一个 httpx transport：网关（以及 Anthropic / Responses 兼容层、测试台）
+都是「按上游 Base URL 拼路径、用 httpx 转发」的写法。默认上游的 Base URL 是
+`config.XHX_INTERNAL_BASE`，`config._build_client` 把本 transport 挂在这个地址上，
+于是这些转发代码一行不改就能用上小浣熊——请求不出进程、不占端口，流式也是真流式
+（返回的响应体是异步迭代器，客户端断开时网关 `aclose()` 会一路传到这里）。
+
+支持的路径：
+  GET  /healthz                 存活 + 账号池概况
+  GET  /v1/models               模型清单（来自小浣熊模型目录，带上下文 / 输出上限）
+  POST /v1/chat/completions     对话（/v2/chat/completions 同义）
+
+流式策略（设置项 `xhx_stream_mode`，默认取 XHX_STREAM_MODE）：
+  v1   —— 调 llm/v1 非流式，再在本地切成标准 SSE（默认，无 v2 的 200108 风控记录）；
+  auto —— 先试 llm/v2 原生流，拿不到 SSE 就降级为 v1 合成；
+  v2   —— 只用 llm/v2 原生流。
+模型是 `Office-Raccoon-Default` 时一律走 office/v3（它只在那条通道上，与上面的策略无关），
+office 的信封流在这里翻译成标准 OpenAI 流 / 补全。
+
+模型不存在（404）时会换号再试：付费档才有的模型只在部分账号上可用，回过「不存在」的
+号一小时内不再接这个模型（见 xhxaccounts.block_model）。
+
+响应头 `x-upstream-account` 带上本次实际使用的账号（网关据此写请求日志的账号列）。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+import httpx
+
+from .. import config, db
+from . import rescue, xhx, xhxaccounts
+from .errtext import err_text
+
+logger = logging.getLogger(__name__)
+
+ACCOUNT_HEADER = 'x-upstream-account'
+MODES = ('v1', 'auto', 'v2')
+# v1 合成流：先等这么久，期间失败就直接回标准错误响应（状态码准确）；
+# 超过这个时间才先回 200 + 心跳，避免客户端首字节超时。
+COMMIT_AFTER = 8.0
+HEARTBEAT_EVERY = 15.0
+REASONING_SLICE = 64
+CONTENT_SLICE = 32
+
+
+def stream_mode() -> str:
+    try:
+        stored = str(db.get_setting('xhx_stream_mode', '') or '').strip().lower()
+    except Exception:  # noqa: BLE001
+        stored = ''
+    mode = stored or config.XHX_STREAM_MODE
+    return mode if mode in MODES else 'v1'
+
+
+# ── 响应构造 ─────────────────────────────────────────────────────────
+
+def _json_response(status: int, payload: Any, account: str = '') -> httpx.Response:
+    hdrs = [('content-type', 'application/json; charset=utf-8')]
+    if account:
+        hdrs.append((ACCOUNT_HEADER, _header_safe(account)))
+    return httpx.Response(status, headers=hdrs,
+                          content=json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+
+
+def _header_safe(value: str) -> str:
+    # 头部只能是 latin-1：中文昵称做百分号编码，网关侧再解码
+    from urllib.parse import quote
+
+    return quote(value, safe='()-_.~ ')
+
+
+def _oai_error(status: int, message: str, code: str = 'upstream_error',
+               err_type: str = 'api_error', upstream: Any = None) -> dict:
+    err: dict = {'message': message, 'type': err_type, 'code': code}
+    if upstream is not None:
+        err['upstream'] = upstream
+    return {'error': err}
+
+
+_SENSITIVE_CODES = frozenset({'100041', '11128', '11', '128', 'content_blocked', 'content_filter'})
+_SENSITIVE_HINTS = (
+    'sensitive_words', 'content_filter', 'content_blocked', 'blocked by security policy',
+    '内容审核', '审核未通过', '敏感词', '敏感内容', '违规内容',
+)
+
+
+def _is_sensitive(payload: Any, status: int = 400) -> bool:
+    """上游内容审核拦截（含 100041 / 11128 / 无 code 纯中文审核文案）。"""
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get('error') if isinstance(payload.get('error'), dict) else payload
+    st_obj = payload.get('status') if isinstance(payload.get('status'), dict) else {}
+    for c in (err.get('code'), payload.get('code'), st_obj.get('code')):
+        if c is not None and str(c) in _SENSITIVE_CODES:
+            return True
+    biz = str(err.get('biz_code') or payload.get('biz_code') or '').upper()
+    if 'SENSITIVE' in biz or 'CONTENT_FILTER' in biz:
+        return True
+    if status in (400, 403, 422, 502):
+        msg = ' '.join(str(x or '') for x in (
+            err.get('message'), err.get('msg'), err.get('details'),
+            payload.get('message'), payload.get('msg'),
+        )).lower()
+        if any(h in msg for h in _SENSITIVE_HINTS):
+            return True
+    return False
+
+
+def _upstream_error(status: int, payload: Any) -> dict:
+    # 返回给客户端的文案**不带上游品牌名**（下游可能是别人的中转 / 面板）。
+    if _is_sensitive(payload, status):
+        return _oai_error(status, '请求内容触发了上游内容审核（敏感词），请修改后重试',
+                          'content_filter', 'invalid_request_error', payload)
+    kind = xhx.classify_failure(status, payload)
+    err_type = {'auth': 'authentication_error', 'rate': 'rate_limit_error',
+                'quota': 'insufficient_quota', 'model': 'invalid_request_error'}.get(kind, 'api_error')
+    code = {'model': 'model_not_found', 'rate': 'rate_limit_exceeded',
+            'quota': 'insufficient_quota', 'auth': 'upstream_auth_failed'}.get(kind, 'upstream_error')
+    return _oai_error(status, f'上游：{xhx.error_message(status, payload)}', code, err_type, payload)
+
+
+class _GenStream(httpx.AsyncByteStream):
+    """把异步生成器包成 httpx 的响应体；aclose 会关掉生成器（触发其 finally）。"""
+
+    def __init__(self, agen: AsyncIterator[bytes]) -> None:
+        self._agen = agen
+
+    async def __aiter__(self):  # noqa: ANN204
+        async for chunk in self._agen:
+            yield chunk
+
+    async def aclose(self) -> None:
+        try:
+            await self._agen.aclose()  # type: ignore[attr-defined]
+        except RuntimeError:
+            pass
+
+
+def _sse_response(agen: AsyncIterator[bytes], account: str = '') -> httpx.Response:
+    hdrs = [('content-type', 'text/event-stream; charset=utf-8'), ('cache-control', 'no-cache')]
+    if account:
+        hdrs.append((ACCOUNT_HEADER, _header_safe(account)))
+    return httpx.Response(200, headers=hdrs, stream=_GenStream(agen))
+
+
+def _frame(obj: Any) -> bytes:
+    return f'data: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode('utf-8')
+
+
+DONE = b'data: [DONE]\n\n'
+
+
+async def _rescue_v1_climb(body: dict, token: str, label: str,
+                           block_msg: str = '', *, allow_learn: bool = True) -> tuple[str, int, Any, str]:
+    """内容审核拦截后按阶梯 1..6 爬坡重跑（同账号，独立预算，不占换号名额）。"""
+    if not rescue.can_rescue(body):
+        return 'exhausted', 400, None, label
+    rescue.note_block(body, block_msg)
+    last_st, last_pl = 400, None
+    attempts = 0
+    for step in range(1, rescue.STAGE_MAX + 1):
+        if attempts >= rescue.BUDGET:
+            break
+        candidate = rescue.apply_step(body, step)
+        if candidate is None:
+            continue
+        attempts += 1
+        try:
+            st, pl = await xhx.chat_v1(token, candidate)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('content rescue: v1 step=%d 请求失败（%s）', step, err_text(exc))
+            return 'non_block', 502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label
+        if st == 200 and isinstance(pl, dict) and isinstance(pl.get('choices'), list):
+            if allow_learn:
+                rescue.remember_for_body(body, [step])
+            logger.info('content rescue: v1 learned step=%d', step)
+            return 'ok', 200, _clean_completion(pl), label
+        if st == 200:
+            st = 502
+        if not _is_sensitive(pl, st):
+            return 'non_block', st, pl, label
+        last_st, last_pl = st, pl
+    rescue.note_exhausted()
+    logger.warning('content rescue: v1 阶梯耗尽，回原始错误')
+    return 'exhausted', last_st, last_pl, label
+
+
+# ── v1 非流式（带事前记忆直出 + 换号重试）────────────────────────────
+
+def _has_history(body: dict) -> bool:
+    """是否为多轮对话续轮（含历史 assistant / tool 消息）：续轮优先复用同一账号以命中上游 KV 缓存。"""
+    msgs = body.get('messages')
+    if not isinstance(msgs, list):
+        return False
+    return any(isinstance(m, dict) and m.get('role') in ('assistant', 'tool', 'function') for m in msgs)
+
+
+async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str]:
+    """调 llm/v1：命中抢救记忆时出站前直接套用（1 次调用直出），账号问题换号重试。"""
+    model = str(body.get('model') or '')
+    if xhxaccounts.model_unavailable_everywhere(model):
+        return 404, _model_missing(model), ''
+    hit = rescue.lookup_for_body(body)
+    send_body = rescue.apply_steps(body, hit[1]) if hit else body
+    invalidated = False
+    sticky_key = rescue.conv_key_of(body)
+    prefer_sticky = _has_history(body)
+
+    tried: set[int] = set()
+    last: tuple[int, Any, str] = (
+        503, _oai_error(503, '没有可用的上游账号（全部停用 / 失效 / 冷却中）',
+                        'no_available_account'), '')
+    for _ in range(config.XHX_MAX_ATTEMPTS):
+        acct = xhxaccounts.pick(tried, model, sticky_key=sticky_key, prefer_sticky=prefer_sticky)
+        if acct is None:
+            break
+        tried.add(acct['id'])
+        label = xhxaccounts.label(acct)
+        if track is not None:
+            track['label'] = label
+        try:
+            status, payload = await xhx.chat_v1(acct['token'], send_body)
+            if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
+                if hit is not None:
+                    rescue.touch(hit[0])
+                    logger.info('content rescue: v1 replaying confirmed steps=%s', hit[1])
+                return 200, _clean_completion(payload), label
+            if status == 200:
+                status = 502
+
+            if hit is not None and _is_sensitive(payload, status):
+                rescue.forget(hit[0])
+                logger.warning('content rescue: v1 记忆失效（steps=%s），作废并回试原文', hit[1])
+                hit = None
+                send_body = body
+                invalidated = True
+                status, payload = await xhx.chat_v1(acct['token'], body)
+                if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
+                    return 200, _clean_completion(payload), label
+                if status == 200:
+                    status = 502
+
+            if _is_sensitive(payload, status):
+                outcome, r_st, r_pl, r_lab = await _rescue_v1_climb(
+                    body, acct['token'], label, xhx.error_message(status, payload),
+                    allow_learn=not invalidated)
+                if outcome == 'ok':
+                    return 200, r_pl, r_lab
+                if outcome == 'non_block' and r_pl is not None:
+                    if r_st == 502 and isinstance(r_pl, dict) and 'error' in r_pl:
+                        return 502, r_pl, r_lab
+                    status, payload = r_st, r_pl
+                else:
+                    return status, _upstream_error(status, payload), label
+        except Exception as exc:  # noqa: BLE001
+            return 502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label
+        finally:
+            xhxaccounts.release(acct['id'])
+
+        kind = xhx.classify_failure(status, payload)
+        last = (status, _upstream_error(status, payload), label)
+        if kind in ('auth', 'rate', 'quota'):
+            xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
+            continue
+        if kind == 'model':
+            xhxaccounts.block_model(acct['id'], model)
+            continue
+        break
+    return last
+
+
+def _model_missing(model: str) -> dict:
+    return _oai_error(404, f'模型 {model} 不存在或当前账号都无权使用（可用模型见 /v1/models）',
+                      'model_not_found', 'invalid_request_error')
+
+
+def _clean_completion(payload: dict) -> dict:
+    """去掉小浣熊私有的 provider_specific_fields，其余保持 OpenAI 原样。"""
+    out = dict(payload)
+    out.pop('provider_specific_fields', None)
+    choices = []
+    for ch in payload.get('choices') or []:
+        if not isinstance(ch, dict):
+            continue
+        ch = dict(ch)
+        ch.pop('provider_specific_fields', None)
+        msg = ch.get('message')
+        if isinstance(msg, dict):
+            msg = dict(msg)
+            psf = msg.pop('provider_specific_fields', None)
+            if not msg.get('reasoning_content') and isinstance(psf, dict) and psf.get('reasoning'):
+                msg['reasoning_content'] = psf.get('reasoning')
+            ch['message'] = msg
+        choices.append(ch)
+    out['choices'] = choices
+    out.setdefault('object', 'chat.completion')
+    return out
+
+
+# ── v1 → 合成 SSE ────────────────────────────────────────────────────
+
+def _slices(text: str, n: int):
+    for i in range(0, len(text), n):
+        yield text[i:i + n]
+
+
+def synth_frames(completion: dict, model: str, include_usage: bool,
+                 *, with_role: bool = True) -> list[bytes]:
+    """把一次完整的补全结果切成标准 OpenAI 流式帧（含 [DONE]）。"""
+    cid = str(completion.get('id') or f'chatcmpl-{uuid.uuid4().hex[:24]}')
+    created = int(completion.get('created') or time.time())
+    model = str(completion.get('model') or model or '')
+
+    def chunk(delta: dict, finish: str | None = None) -> bytes:
+        return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                       'model': model,
+                       'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})
+
+    choice = (completion.get('choices') or [{}])[0] or {}
+    msg = choice.get('message') or {}
+    out: list[bytes] = []
+    if with_role:
+        out.append(chunk({'role': 'assistant', 'content': ''}))
+    reasoning = msg.get('reasoning_content') or ''
+    if isinstance(reasoning, str) and reasoning:
+        out.extend(chunk({'reasoning_content': p}) for p in _slices(reasoning, REASONING_SLICE))
+    content = msg.get('content') or ''
+    if isinstance(content, str) and content:
+        out.extend(chunk({'content': p}) for p in _slices(content, CONTENT_SLICE))
+    for i, call in enumerate(msg.get('tool_calls') or []):
+        if not isinstance(call, dict):
+            continue
+        fn = call.get('function') or {}
+        out.append(chunk({'tool_calls': [{
+            'index': i, 'id': call.get('id') or f'call_{uuid.uuid4().hex[:24]}',
+            'type': call.get('type') or 'function',
+            'function': {'name': fn.get('name') or '', 'arguments': fn.get('arguments') or ''},
+        }]}))
+    out.append(chunk({}, str(choice.get('finish_reason') or 'stop')))
+    if include_usage and isinstance(completion.get('usage'), dict):
+        out.append(_frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                           'model': model, 'choices': [], 'usage': completion['usage']}))
+    out.append(DONE)
+    return out
+
+
+async def _synth_stream(body: dict) -> httpx.Response:
+    model = str(body.get('model') or '')
+    opts = body.get('stream_options')
+    include_usage = isinstance(opts, dict) and opts.get('include_usage') is True
+    track: dict[str, str] = {}
+    task = asyncio.create_task(_v1_call(body, track))
+    done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
+    if done:
+        status, payload, label = task.result()
+        if status != 200:
+            return _json_response(status, payload, label)
+        return _sse_response(_iter(synth_frames(payload, model, include_usage)), label)
+
+    # 还没结束：先回 200 + 心跳，结果出来再一次性切片发出
+    cid = f'chatcmpl-{uuid.uuid4().hex[:24]}'
+    created = int(time.time())
+
+    def beat(delta: dict) -> bytes:
+        return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                       'model': model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]})
+
+    async def gen():
+        try:
+            yield beat({'role': 'assistant', 'content': ''})
+            while True:
+                finished, _ = await asyncio.wait({task}, timeout=HEARTBEAT_EVERY)
+                if finished:
+                    break
+                # 空 delta 的数据帧：保持连接与网关空闲看门狗，客户端不会显示任何内容
+                yield beat({})
+            status, payload, _label = task.result()
+            if status != 200:
+                yield _frame(payload if isinstance(payload, dict) else _oai_error(status, str(payload)))
+                yield DONE
+                return
+            for frame in synth_frames(payload, model, include_usage, with_role=False):
+                yield frame
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return _sse_response(gen(), track.get('label', ''))
+
+
+async def _iter(frames: list[bytes]):
+    for f in frames:
+        yield f
+
+
+# ── v2 原生流 ────────────────────────────────────────────────────────
+
+def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
+                 *, on_clean_finish=None) -> httpx.Response:
+    async def gen(resp=resp, account_id=account_id):
+        clean = False
+        try:
+            async for chunk in resp.aiter_raw():
+                yield chunk
+            clean = True
+        finally:
+            await resp.aclose()
+            xhxaccounts.release(account_id)
+            if clean and on_clean_finish is not None:
+                try:
+                    on_clean_finish()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return _sse_response(gen(), label)
+
+
+async def _read_v2_error(resp: httpx.Response) -> tuple[int, Any]:
+    raw = await resp.aread()
+    await resp.aclose()
+    try:
+        payload: Any = json.loads(raw.decode('utf-8', errors='replace'))
+    except Exception:  # noqa: BLE001
+        payload = {'raw': raw[:400].decode('utf-8', errors='replace')}
+    status = resp.status_code if resp.status_code >= 400 else 502
+    return status, payload
+
+
+async def _v2_stream(body: dict, *, fallback: bool) -> httpx.Response:
+    model = str(body.get('model') or '')
+    if xhxaccounts.model_unavailable_everywhere(model):
+        return _json_response(404, _model_missing(model))
+    hit = rescue.lookup_for_body(body)
+    send_body = rescue.apply_steps(body, hit[1]) if hit else body
+    invalidated = False
+    sticky_key = rescue.conv_key_of(body)
+    prefer_sticky = _has_history(body)
+
+    tried: set[int] = set()
+    last: tuple[int, Any, str] = (503, _oai_error(503, '没有可用的上游账号', 'no_available_account'), '')
+    v2_budget = max(config.XHX_MAX_ATTEMPTS, getattr(config, 'XHX_V2_MAX_ATTEMPTS', 8))
+    v2_in_flight = getattr(config, 'XHX_V2_MAX_IN_FLIGHT', 2)
+    for _ in range(v2_budget):
+        acct = xhxaccounts.pick(tried, model, skip_v2_blocked=True,
+                                sticky_key=sticky_key, prefer_sticky=prefer_sticky,
+                                max_in_flight=v2_in_flight)
+        if acct is None and not fallback and not tried:
+            acct = xhxaccounts.pick(tried, model, skip_v2_blocked=False,
+                                    sticky_key=sticky_key, prefer_sticky=prefer_sticky)
+        if acct is None:
+            break
+        tried.add(acct['id'])
+        account_id = acct['id']
+        label = xhxaccounts.label(acct)
+        try:
+            resp = await xhx.chat_v2_open(acct['token'], send_body)
+        except Exception as exc:  # noqa: BLE001
+            xhxaccounts.release(account_id)
+            last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
+            if isinstance(exc, httpx.TransportError) and len(tried) < 2:
+                logger.warning('llm/v2 传输波动（%s），换连接重试一次', err_text(exc))
+                continue
+            logger.warning('llm/v2 请求失败（%s）%s', err_text(exc), '，降级为 v1 合成流' if fallback else '')
+            break
+
+        ctype = (resp.headers.get('content-type') or '').lower()
+        if resp.status_code == 200 and 'event-stream' in ctype:
+            if hit is not None:
+                rescue.touch(hit[0])
+                logger.info('content rescue: v2 replaying confirmed steps=%s', hit[1])
+            return _wrap_v2_sse(resp, account_id, label)
+
+        status, payload = await _read_v2_error(resp)
+
+        if hit is not None and _is_sensitive(payload, status):
+            rescue.forget(hit[0])
+            logger.warning('content rescue: v2 记忆失效（steps=%s），作废并回试原文', hit[1])
+            hit = None
+            send_body = body
+            invalidated = True
+            try:
+                resp0 = await xhx.chat_v2_open(acct['token'], body)
+            except Exception as exc:  # noqa: BLE001
+                xhxaccounts.release(account_id)
+                last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
+                break
+            if resp0.status_code == 200 and 'event-stream' in (resp0.headers.get('content-type') or '').lower():
+                return _wrap_v2_sse(resp0, account_id, label)
+            status, payload = await _read_v2_error(resp0)
+
+        if _is_sensitive(payload, status) and rescue.can_rescue(body):
+            rescue.note_block(body, xhx.error_message(status, payload))
+            attempts = 0
+            aborted_for_channel = False
+            for step in range(1, rescue.STAGE_MAX + 1):
+                if attempts >= rescue.BUDGET:
+                    break
+                cand = rescue.apply_step(body, step)
+                if cand is None:
+                    continue
+                attempts += 1
+                try:
+                    r_step = await xhx.chat_v2_open(acct['token'], cand)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('content rescue: v2 step=%d 请求失败（%s）', step, err_text(exc))
+                    status = 502
+                    payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
+                    aborted_for_channel = True
+                    break
+                if r_step.status_code == 200 and 'event-stream' in (r_step.headers.get('content-type') or '').lower():
+                    learned_step = step
+                    can_learn = not invalidated
+                    logger.info('content rescue: v2 rescued at step=%d', learned_step)
+                    return _wrap_v2_sse(
+                        r_step, account_id, label,
+                        on_clean_finish=(lambda s=learned_step: rescue.remember_for_body(body, [s])) if can_learn else None,
+                    )
+                st_s, pl_s = await _read_v2_error(r_step)
+                if not _is_sensitive(pl_s, st_s):
+                    status, payload = st_s, pl_s
+                    aborted_for_channel = True
+                    break
+                status, payload = st_s, pl_s
+            if not aborted_for_channel:
+                xhxaccounts.release(account_id)
+                rescue.note_exhausted()
+                logger.warning('content rescue: v2 阶梯耗尽，回原始错误')
+                return _json_response(status, _upstream_error(status, payload), label)
+
+        xhxaccounts.release(account_id)
+        v2_ttl = xhx.v2_restriction_ttl(status, payload)
+        if v2_ttl > 0:
+            xhxaccounts.block_v2(acct['uid'], ttl=v2_ttl)
+            last = (status, _upstream_error(status, payload), label)
+            logger.warning('llm/v2 账号 %s 受限 %.0fs（%s），换其它 v2 账号重试', label, v2_ttl,
+                           xhx.error_message(status, payload))
+            continue
+        kind = xhx.classify_failure(status, payload)
+        last = (status, _upstream_error(status, payload), label)
+        if kind == 'auth':
+            xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
+            continue
+        if kind == 'model':
+            xhxaccounts.block_model(acct['id'], model)
+            continue
+        if kind in ('rate', 'quota'):
+            xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
+            continue
+        if fallback:
+            logger.warning('llm/v2 不可用（%s），降级为 v1 合成流', xhx.error_message(status, payload))
+            return await _synth_stream(body)
+        break
+    if fallback:
+        if last[0] != 503 or xhxaccounts.candidates():
+            if tried:
+                logger.warning('候选账号 llm/v2 均受限或不可用，降级为 v1 合成流')
+            else:
+                logger.debug('候选账号 llm/v2 均在静默或并发满载，直走 v1 合成流')
+            return await _synth_stream(body)
+    return _json_response(*last)
+
+
+# ── office/v3（Office-Raccoon-Default）────────────────────────────────
+
+def is_office_model(model: object) -> bool:
+    return str(model or '').strip().lower() == xhx.OFFICE_MODEL.lower()
+
+
+def _office_usage(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    pt = int(raw.get('prompt_tokens') or 0)
+    ct = int(raw.get('completion_tokens') or 0)
+    return {'prompt_tokens': pt, 'completion_tokens': ct,
+            'total_tokens': int(raw.get('total_tokens') or (pt + ct))}
+
+
+async def _office_events(resp: httpx.Response):
+    """解析 office/v3 的信封流，产出 {'delta'} / {'finish','usage'} / {'error'} 事件。
+
+    信封形如 `data:{"data":{"usage":{…},"choices":[{"delta":"文本","finish_reason":""}]},
+    "status":{"code":0},"is_heartbeat":false}`；中间帧的 usage 是占位值，只认结束帧的。
+    """
+    buf = ''
+    async for piece in resp.aiter_text():
+        buf += piece
+        while '\n' in buf:
+            line, buf = buf.split('\n', 1)
+            line = line.strip()
+            if not line.startswith('data:'):
+                continue
+            data = line[5:].strip()
+            if not data or data == '[DONE]':
+                continue
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get('is_heartbeat'):
+                continue
+            st = obj.get('status')
+            if isinstance(st, dict) and st.get('code') not in (None, 0):
+                yield {'error': f"上游：{st.get('message') or ''} code={st.get('code')}"}
+                return
+            d = obj.get('data') if isinstance(obj.get('data'), dict) else {}
+            choices = d.get('choices') if isinstance(d.get('choices'), list) else []
+            ch = choices[0] if choices and isinstance(choices[0], dict) else {}
+            delta = ch.get('delta')
+            if isinstance(delta, str) and delta:
+                yield {'delta': delta}
+            if ch.get('finish_reason'):
+                yield {'finish': str(ch['finish_reason']), 'usage': _office_usage(d.get('usage'))}
+                return
+
+
+async def _office(body: dict) -> httpx.Response:
+    model = xhx.OFFICE_MODEL
+    stream = bool(body.get('stream'))
+    opts = body.get('stream_options')
+    include_usage = isinstance(opts, dict) and opts.get('include_usage') is True
+    tried: set[int] = set()
+    last: tuple[int, Any, str] = (503, _oai_error(503, '没有可用的上游账号', 'no_available_account'), '')
+    for _ in range(config.XHX_MAX_ATTEMPTS):
+        acct = xhxaccounts.pick(tried)
+        if acct is None:
+            break
+        tried.add(acct['id'])
+        label = xhxaccounts.label(acct)
+        try:
+            resp = await xhx.office_open(acct['token'], body)
+        except Exception as exc:  # noqa: BLE001
+            xhxaccounts.release(acct['id'])
+            return _json_response(502, _oai_error(502, f'上游不可达：{err_text(exc)}',
+                                                  'upstream_unavailable'), label)
+        ctype = (resp.headers.get('content-type') or '').lower()
+        if resp.status_code == 200 and 'event-stream' in ctype:
+            account_id = acct['id']
+            cid = f'chatcmpl-{uuid.uuid4().hex[:24]}'
+            created = int(time.time())
+
+            def chunk(delta: dict, finish: str | None = None) -> bytes:
+                return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                               'model': model,
+                               'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})
+
+            async def frames(resp=resp, account_id=account_id):
+                finished = False
+                usage = None
+                try:
+                    yield chunk({'role': 'assistant', 'content': ''})
+                    async for ev in _office_events(resp):
+                        if 'error' in ev:
+                            yield _frame(_oai_error(502, ev['error'], 'upstream_error'))
+                            break
+                        if 'delta' in ev:
+                            yield chunk({'content': ev['delta']})
+                        if 'finish' in ev:
+                            finished = True
+                            usage = ev.get('usage')
+                            yield chunk({}, ev['finish'])
+                    if not finished:
+                        yield chunk({}, 'stop')
+                    if include_usage and usage:
+                        yield _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                                      'model': model, 'choices': [], 'usage': usage})
+                    yield DONE
+                finally:
+                    await resp.aclose()
+                    xhxaccounts.release(account_id)
+
+            if stream:
+                return _sse_response(frames(), label)
+            # 非流式：office 只有流，在这里把整段收齐再拼成一个补全
+            text: list[str] = []
+            finish = 'stop'
+            usage = None
+            error = ''
+            try:
+                async for ev in _office_events(resp):
+                    if 'error' in ev:
+                        error = ev['error']
+                        break
+                    if 'delta' in ev:
+                        text.append(ev['delta'])
+                    if 'finish' in ev:
+                        finish = ev['finish']
+                        usage = ev.get('usage')
+            finally:
+                await resp.aclose()
+                xhxaccounts.release(account_id)
+            if error:
+                return _json_response(502, _oai_error(502, error, 'upstream_error'), label)
+            completion = {
+                'id': cid, 'object': 'chat.completion', 'created': created, 'model': model,
+                'choices': [{'index': 0, 'finish_reason': finish,
+                             'message': {'role': 'assistant', 'content': ''.join(text)}}],
+            }
+            if usage:
+                completion['usage'] = usage
+            return _json_response(200, completion, label)
+        raw = await resp.aread()
+        await resp.aclose()
+        xhxaccounts.release(acct['id'])
+        try:
+            payload: Any = json.loads(raw.decode('utf-8', errors='replace'))
+        except Exception:  # noqa: BLE001
+            payload = {'raw': raw[:400].decode('utf-8', errors='replace')}
+        status = resp.status_code if resp.status_code >= 400 else 502
+        kind = xhx.classify_failure(status, payload)
+        last = (status, _upstream_error(status, payload), label)
+        if kind in ('auth', 'rate', 'quota'):
+            xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
+            continue
+        break
+    return _json_response(*last)
+
+
+# ── 入口 ─────────────────────────────────────────────────────────────
+
+def _lift_max_tokens(body: dict) -> None:
+    """把明显偏小的 max_tokens 抬到下限。
+
+    实测 sn-deepseek-v4-1-flash-1017 这类模型会先产出 reasoning，
+    max_tokens=8 时正文为空（finish_reason=length），客户端会误判为转发故障。
+    只处理"显式给了且太小"的情况；没给就交给上游默认。
+    """
+    floor = getattr(config, 'XHX_MIN_MAX_TOKENS', 0)
+    if floor <= 0:
+        return
+    for key in ('max_tokens', 'max_completion_tokens'):
+        val = body.get(key)
+        if isinstance(val, int) and 0 < val < floor:
+            body[key] = floor
+
+
+
+async def chat(body: Any) -> httpx.Response:
+    if not isinstance(body, dict):
+        return _json_response(400, _oai_error(400, '请求体必须是 JSON 对象', 'invalid_request',
+                                              'invalid_request_error'))
+    if not isinstance(body.get('model'), str) or not body['model'].strip():
+        return _json_response(400, _oai_error(400, '缺少 model', 'invalid_model',
+                                              'invalid_request_error'))
+    if not isinstance(body.get('messages'), list) or not body['messages']:
+        return _json_response(400, _oai_error(400, 'messages 不能为空', 'invalid_request',
+                                              'invalid_request_error'))
+    _lift_max_tokens(body)
+    if is_office_model(body.get('model')):
+        return await _office({**body, 'model': xhx.OFFICE_MODEL})
+    if not body.get('stream'):
+        status, payload, label = await _v1_call(body)
+        return _json_response(status, payload, label)
+    mode = stream_mode()
+    if mode == 'v1':
+        return await _synth_stream(body)
+    return await _v2_stream(body, fallback=(mode == 'auto'))
+
+
+async def models_payload() -> dict:
+    from . import modelcatalog
+
+    cat = await modelcatalog.catalog()
+    data = []
+    for m in cat.get('models') or []:
+        entry = {
+            'id': m['id'],
+            'object': 'model',
+            'created': 0,
+            'owned_by': 'xiaohuanxiong',
+            'name': m.get('name') or m['id'],
+            'description': m.get('description') or '',
+            'context_length': m.get('context_length') or 0,
+            'max_output_tokens': m.get('max_output_tokens') or 0,
+            'supports_images': m.get('supports_images'),
+            'supports_reasoning': bool(m.get('supports_reasoning')),
+        }
+        data.append(entry)
+    return {'object': 'list', 'data': data}
+
+
+class XhxTransport(httpx.AsyncBaseTransport):
+    """挂在 `config.XHX_INTERNAL_BASE` 上的进程内上游。"""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rstrip('/') or '/'
+        method = request.method.upper()
+        try:
+            if method == 'GET' and path == '/healthz':
+                s = xhxaccounts.summary()
+                return _json_response(200, {'status': 'ok', 'accounts': s['total'],
+                                             'healthy': s['healthy']})
+            if method == 'GET' and path in ('/v1/models', '/models'):
+                return _json_response(200, await models_payload())
+            if method == 'GET' and path == '/status':
+                return _json_response(200, xhxaccounts.pool_status())
+            if method == 'POST' and path in ('/v1/chat/completions', '/v2/chat/completions',
+                                             '/chat/completions'):
+                raw = await request.aread()
+                try:
+                    body = json.loads(raw.decode('utf-8') or '{}')
+                except Exception:  # noqa: BLE001
+                    return _json_response(400, _oai_error(400, '请求体不是合法 JSON',
+                                                          'invalid_json', 'invalid_request_error'))
+                return await chat(body)
+        except Exception as exc:  # noqa: BLE001 —— 适配层自身的异常也要回成 OpenAI 错误
+            logger.exception('小浣熊适配层异常')
+            return _json_response(500, _oai_error(500, f'适配层异常：{err_text(exc)}', 'internal_error'))
+        return _json_response(404, _oai_error(404, f'未知路径 {method} {path}', 'not_found',
+                                              'invalid_request_error'))

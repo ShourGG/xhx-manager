@@ -1,0 +1,38 @@
+# XHX Manager —— docker compose up -d --build
+#
+# 端口默认只绑本机：公网访问请在前面加反向代理（HTTPS + 访问控制）。
+# 首次启动时日志里会打印一次随机的初始管理员密码（也写在数据卷的
+# data/initial-admin-password.txt 里，改过密码后自动删除）。
+services:
+  xhx-manager:
+    build:
+      context: .
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        BASE_PATH: ${WB_BASE_PATH:-}
+    image: xhx-manager:latest
+    container_name: xhx-manager
+    restart: unless-stopped
+    ports:
+      - "${XHX_BIND:-127.0.0.1}:${WB_MANAGER_PORT:-7864}:7864"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WB_MANAGER_HOST: 0.0.0.0
+      WB_MANAGER_PORT: 7864
+      WB_DATA_DIR: /app/data
+    volumes:
+      # 命名卷：首次创建继承镜像内目录的属主（uid 10001），不需要 chown
+      - xhx-data:/app/data
+    # 跨境部署（服务器在海外、小浣熊在国内）建议打开：只作用于本容器，不改宿主机。
+    # 实测（美西 → 小浣熊，上传 350KB 请求体）：默认 cubic 5–10 秒且越用越慢，
+    # BBR + 空闲不重置窗口稳定在 4.2–5 秒。宿主机需先加载模块：
+    #   modprobe tcp_bbr && echo tcp_bbr > /etc/modules-load.d/tcp_bbr.conf
+    # sysctls:
+    #   net.ipv4.tcp_congestion_control: bbr
+    #   net.ipv4.tcp_slow_start_after_idle: 0
+
+volumes:
+  xhx-data:

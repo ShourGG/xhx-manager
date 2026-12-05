@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 安装后端依赖
+        run: pip install -r server/requirements.txt
+      - name: 后端测试（含借 Node 跑的前端逻辑测试）
+        env:
+          PYTHONUTF8: '1'
+        run: python -m unittest discover -s server/tests -t .
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 安装前端依赖
+        working-directory: web
+        run: npm ci
+      - name: web/lib 逻辑测试（Node type stripping）
+        run: node --test web/lib/*.test.mjs
+      - name: 类型检查与静态导出
+        working-directory: web
+        run: |
+          npx tsc --noEmit -p .
+          NEXT_OUTPUT_EXPORT=1 npx next build

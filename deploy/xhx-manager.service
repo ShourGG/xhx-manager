@@ -1,0 +1,20 @@
+[Unit]
+Description=XHX Manager (Xiaohuanxiong account pool & OpenAI-compatible gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xhx
+Group=xhx
+WorkingDirectory=/opt/xhx-manager
+Environment=WB_DATA_DIR=/opt/xhx-manager/data
+Environment=WB_STATIC_DIR=/opt/xhx-manager/web/out
+EnvironmentFile=-/opt/xhx-manager/.env
+ExecStart=/opt/xhx-manager/.venv/bin/python -m server.serve --host ${WB_MANAGER_HOST} --port ${WB_MANAGER_PORT} --env-file /opt/xhx-manager/.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
