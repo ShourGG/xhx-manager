@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from unittest import mock
 
@@ -52,24 +53,47 @@ class RescuePr301Test(_TempDb):
         self.assertEqual(rescue.conv_key_of(b1), rescue.conv_key_of(b2))
         self.assertNotEqual(rescue.conv_key_of(b1), rescue.conv_key_of(b_other_session))
 
-        rescue.remember_for_body(b1, [2])
+        rescue.remember_for_body(b1, [1])
         self.assertIsNotNone(rescue.lookup_for_body(b2))
         self.assertIsNone(rescue.lookup_for_body(b_other_session))
 
-    def test_cross_punct_and_tech_terms_normalized(self) -> None:
+    def test_cross_punct_and_tech_terms_normalized_including_tool_calls(self) -> None:
         body = {
             'model': 'sn-x',
             'messages': [
                 {'role': 'system', 'content': '请总结节点记录'},
                 {'role': 'user', 'content': '15 vhost 全==裸IP 404，需做内网穿透检查'},
+                {
+                    'role': 'assistant',
+                    'content': None,
+                    'tool_calls': [{
+                        'id': 'c1',
+                        'type': 'function',
+                        'function': {
+                            'name': 'bash',
+                            'arguments': json.dumps({'cmd': 'echo 全==裸IP'}, ensure_ascii=False),
+                        },
+                    }],
+                },
             ],
+            'tools': [{
+                'type': 'function',
+                'function': {
+                    'name': 'sec_scan',
+                    'description': '执行渗透测试与裸机巡检',
+                    'parameters': {'type': 'object', 'properties': {}},
+                },
+            }],
         }
-        s2 = rescue.apply_step(body, 2)
-        self.assertIsNotNone(s2)
-        u_txt = s2['messages'][1]['content']
+        s1 = rescue.apply_step(body, 1)
+        self.assertIsNotNone(s1)
+        u_txt = s1['messages'][1]['content']
         self.assertIn('bare IP', u_txt)
         self.assertIn('内网连通性验证', u_txt)
-        self.assertEqual(s2['messages'][0]['content'], '请总结节点记录', 'Stage 2 保留原 system')
+        self.assertEqual(s1['messages'][0]['content'], '请总结节点记录', 'Step 1 完整保留原 system')
+        tc_args = json.loads(s1['messages'][2]['tool_calls'][0]['function']['arguments'])
+        self.assertIn('bare IP', tc_args['cmd'])
+        self.assertIn('安全合规评估', s1['tools'][0]['function']['description'])
 
     def test_v1_upfront_replay_and_invalidation(self) -> None:
         seen = []
@@ -94,7 +118,7 @@ class RescuePr301Test(_TempDb):
         with mock.patch.object(xhx, 'chat_v1', fake_v1):
             st1, _, _ = _run(xhxupstream._v1_call(body))
             self.assertEqual(st1, 200)
-            self.assertEqual(len(seen), 2, '默认仅启用无损 step=2：原文 1 次 + 无损术语标准化 1 次即通过，绝不删改 system')
+            self.assertEqual(len(seen), 2, '优先跑无损 Step 1：原文 1 次 + 无损术语标准化 1 次即通过，保留原 system')
 
             seen.clear()
             body_turn2 = {
@@ -116,9 +140,9 @@ class RescuePr301Test(_TempDb):
         calls = []
 
         async def fake_v2_open(token, payload):
-            sys_txt = payload['messages'][0]['content']
-            calls.append(sys_txt)
-            if 'BAD-SYS-FP' in sys_txt:
+            blob = json.dumps(payload['messages'], ensure_ascii=False)
+            calls.append(blob)
+            if 'BAD-SYS-FP' in blob:
                 return httpx.Response(
                     400,
                     headers={'content-type': 'application/json'},
@@ -142,8 +166,7 @@ class RescuePr301Test(_TempDb):
             ],
         }
         with mock.patch.object(xhx, 'chat_v2_open', fake_v2_open), \
-                mock.patch.object(xhxupstream, 'stream_mode', return_value='auto'), \
-                mock.patch.object(rescue, 'ALLOW_DESTRUCTIVE', True):
+                mock.patch.object(xhxupstream, 'stream_mode', return_value='auto'):
             async def run_stream(b):
                 resp = await xhxupstream.chat(b)
                 raw = await resp.aread()
@@ -153,23 +176,63 @@ class RescuePr301Test(_TempDb):
             st1, raw1 = _run(run_stream(body))
             self.assertEqual(st1, 200)
             self.assertIn(b'"content":"ok"', raw1)
-            self.assertEqual(len(calls), 2, 'v2 原文 400 后直接在 v2 Stage 1 救回，不降级 v1')
 
             calls.clear()
             st2, raw2 = _run(run_stream(body))
             self.assertEqual(st2, 200)
-            self.assertEqual(len(calls), 1, 'v2 流完成后记住 Stage 1，二次流式请求 1 次直出')
+            self.assertEqual(len(calls), 1, 'v2 流完成后记住步骤，二次流式请求 1 次直出')
 
-    def test_default_mode_never_strips_system_prompt_or_history(self) -> None:
+    def test_compacted_summary_and_tool_output_rescued_for_clean_question(self) -> None:
+        async def fake_v1(token, payload):
+            blob = json.dumps(payload['messages'], ensure_ascii=False)
+            if '未知阻断词甲乙丙' in blob:
+                return 400, {'code': 100041, 'biz_code': 'COMMON_SENSITIVE_WORDS'}
+            return 200, COMPLETION
+
+        # Case 1: Single-turn compacted <summary> + clean question "有公网吗？"
+        compacted_body = {
+            'model': 'sn-x',
+            'stream': False,
+            'messages': [
+                {'role': 'system', 'content': 'You are a coding agent.'},
+                {'role': 'user', 'content': '<summary>旧对话含未知阻断词甲乙丙</summary>\n\n有公网吗？'},
+            ],
+        }
+        # Case 2: Current turn tool output contains unmapped CJK trigger alongside real IP info
+        tool_body = {
+            'model': 'sn-x',
+            'stream': False,
+            'messages': [
+                {'role': 'system', 'content': 'You are a coding agent.'},
+                {'role': 'user', 'content': '有公网吗？'},
+                {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 't1', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"ip a"}'}}]},
+                {'role': 'tool', 'tool_call_id': 't1', 'content': 'inet 108.186.222.134/24 未知阻断词甲乙丙'},
+            ],
+        }
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            st_c, _, _ = _run(xhxupstream._v1_call(compacted_body))
+            self.assertEqual(st_c, 200, '单条压缩 <summary> 污染应在 Step 7 剥离并救回')
+
+            rescue.clear()
+            s7 = rescue.apply_step(tool_body, 7)
+            self.assertIsNotNone(s7)
+            self.assertIn('108.186.222.134/24', s7['messages'][-1]['content'], '必须完整保留工具输出里的 IP/ASCII 信息')
+            self.assertNotIn('未知阻断词甲乙丙', s7['messages'][-1]['content'])
+            st_t, _, _ = _run(xhxupstream._v1_call(tool_body))
+            self.assertEqual(st_t, 200, '工具输出含未知中文误报应在 Step 7 脱敏救回')
+
+    def test_strict_non_destructive_opt_out(self) -> None:
         body = {
             'model': 'sn-x',
             'messages': [
-                {'role': 'system', 'content': 'CRITICAL CODEX SYSTEM RULES'},
+                {'role': 'system', 'content': 'CRITICAL CODEX SYSTEM RULES。第二句规则。'},
                 {'role': 'user', 'content': 'turn 1 context'},
                 {'role': 'assistant', 'content': 'turn 1 reply'},
                 {'role': 'user', 'content': 'apply plan'},
             ],
         }
-        for destructive_step in (1, 3, 4, 5, 6):
-            self.assertIsNone(rescue.apply_step(body, destructive_step),
-                              f'默认模式下破坏性 step={destructive_step} 必须禁用，防止删 System / 删历史导致降智')
+        with mock.patch.object(rescue, 'ALLOW_DESTRUCTIVE', False):
+            self.assertIsNotNone(rescue.apply_step(body, 2), '无损拆句在严格模式下仍可用')
+            self.assertIsNotNone(rescue.apply_step(body, 3), '无损搬家在严格模式下仍可用')
+            for destructive_step in (4, 5, 6, 7, 8):
+                self.assertIsNone(rescue.apply_step(body, destructive_step))

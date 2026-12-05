@@ -178,7 +178,7 @@ async def _rescue_v1_climb(body: dict, token: str, label: str,
             logger.warning('content rescue: v1 step=%d 请求失败（%s）', step, err_text(exc))
             return 'non_block', 502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label
         if st == 200 and isinstance(pl, dict) and isinstance(pl.get('choices'), list):
-            if allow_learn:
+            if allow_learn and step <= 7:
                 rescue.remember_for_body(body, [step])
             logger.info('content rescue: v1 learned step=%d', step)
             return 'ok', 200, _clean_completion(pl), label
@@ -248,6 +248,8 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
                     status = 502
 
             if _is_sensitive(payload, status):
+                if track is not None:
+                    track['rescuing'] = '1'
                 outcome, r_st, r_pl, r_lab = await _rescue_v1_climb(
                     body, acct['token'], label, xhx.error_message(status, payload),
                     allow_learn=not invalidated)
@@ -358,6 +360,8 @@ async def _synth_stream(body: dict) -> httpx.Response:
     track: dict[str, str] = {}
     task = asyncio.create_task(_v1_call(body, track))
     done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
+    if not done and track.get('rescuing'):
+        done, _pending = await asyncio.wait({task}, timeout=20.0)
     if done:
         status, payload, label = task.result()
         if status != 200:
@@ -516,7 +520,7 @@ async def _v2_stream(body: dict, *, fallback: bool) -> httpx.Response:
                     break
                 if r_step.status_code == 200 and 'event-stream' in (r_step.headers.get('content-type') or '').lower():
                     learned_step = step
-                    can_learn = not invalidated
+                    can_learn = (not invalidated) and (learned_step <= 7)
                     logger.info('content rescue: v2 rescued at step=%d', learned_step)
                     return _wrap_v2_sse(
                         r_step, account_id, label,
