@@ -886,8 +886,9 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return None, _oai_error(str(exc), 503, 'api_error', 'upstream_unavailable')
 
 
-def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
-    """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
+def _scan_sse(pending: str, usage: dict,
+              sse_error: dict | None = None) -> tuple[str, bool]:
+    """扫描 SSE 文本片段：提取 usage、捕获内嵌错误帧，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
     为什么要单独判断「正文」：OpenAI 流的第一块通常只有 role、content 为空，
@@ -908,6 +909,15 @@ def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
             continue
         if not isinstance(obj, dict):
             continue
+        if sse_error is not None and not sse_error and isinstance(obj.get('error'), dict):
+            err_obj = obj['error']
+            err_type = str(err_obj.get('type') or '')
+            err_code = str(err_obj.get('code') or '')
+            sse_error['message'] = json.dumps({'error': err_obj}, ensure_ascii=False)[:500]
+            sse_error['status'] = (
+                400 if (err_type == 'invalid_request_error' or err_code == 'content_filter')
+                else 502
+            )
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -1520,6 +1530,7 @@ async def _chat(request: Request, upstream_path: str):
 
     async def generator():
         usage: dict = {}
+        sse_error: dict = {}
         pending = ''
         error_text: str | None = None
         # 首字延迟：只记一次，取「首个含正文的 delta」到达时刻。
@@ -1591,7 +1602,7 @@ async def _chat(request: Request, upstream_path: str):
                     yield chunk
                     continue
                 pending += piece
-                pending, saw_content = _scan_sse(pending, usage)
+                pending, saw_content = _scan_sse(pending, usage, sse_error)
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
@@ -1601,18 +1612,24 @@ async def _chat(request: Request, upstream_path: str):
             latency = int((time.time() - started) * 1000)
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
+            final_error = error_text or sse_error.get('message')
+            rec_status = (
+                int(sse_error['status'])
+                if (status_code == 200 and sse_error and pt == 0 and ct == 0 and first_token_ms is None)
+                else status_code
+            )
             _record(
-                key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                latency, ua, error_text, True, usage=usage,
+                key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
+                latency, ua, final_error, True, usage=usage,
                 first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
                 account=upstream_account(resp),
             )
             await asyncio.to_thread(
                 tap_svc.capture,
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=status_code,
+                path=upstream_path, protocol='chat', status=rec_status,
                 latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
+                text=raw_stream.text(), usage=usage, error=final_error,
                 upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
             )
 

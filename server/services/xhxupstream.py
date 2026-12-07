@@ -44,7 +44,7 @@ ACCOUNT_HEADER = 'x-upstream-account'
 MODES = ('v1', 'auto', 'v2')
 # v1 合成流：先等这么久，期间失败就直接回标准错误响应（状态码准确）；
 # 超过这个时间才先回 200 + 心跳，避免客户端首字节超时。
-COMMIT_AFTER = 8.0
+COMMIT_AFTER = float(config.XHX_SYNTH_COMMIT_AFTER)
 HEARTBEAT_EVERY = 15.0
 REASONING_SLICE = 64
 CONTENT_SLICE = 32
@@ -262,7 +262,14 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
                 else:
                     return status, _upstream_error(status, payload), label
         except Exception as exc:  # noqa: BLE001
-            return 502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label
+            err_payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
+            last = (502, err_payload, label)
+            if (isinstance(exc, httpx.TransportError)
+                    and not isinstance(exc, httpx.ReadTimeout)
+                    and len(tried) < 2):
+                logger.warning('llm/v1 传输波动（%s），换账号重试一次', err_text(exc))
+                continue
+            return 502, err_payload, label
         finally:
             xhxaccounts.release(acct['id'])
 
@@ -273,6 +280,9 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
             continue
         if kind == 'model':
             xhxaccounts.block_model(acct['id'], model)
+            continue
+        if status in (502, 503, 504) and len(tried) < 2:
+            logger.warning('llm/v1 上游瞬时 %d（%s），换账号重试一次', status, label)
             continue
         break
     return last
@@ -745,6 +755,20 @@ def _lift_max_tokens(body: dict) -> None:
 
 
 
+def _sanitize_model_params(body: dict) -> None:
+    """对上游模型组存在硬性采样参数限制的模型做兼容归一，避免下游客户端自定义参数直接吃 400。
+
+    实测 sn-kimi-k3-1-pro 上游 LiteLLM 模型组在思考档位下强制要求 temperature=1、top_p=0.95，
+    下游传 0.8 等常规温度会被直接拒绝。
+    """
+    model_l = str(body.get('model') or '').strip().lower()
+    if 'kimi-k3' in model_l:
+        if 'temperature' in body and body['temperature'] is not None and body['temperature'] != 1:
+            body['temperature'] = 1
+        if 'top_p' in body and body['top_p'] is not None and body['top_p'] != 0.95:
+            body['top_p'] = 0.95
+
+
 async def chat(body: Any) -> httpx.Response:
     if not isinstance(body, dict):
         return _json_response(400, _oai_error(400, '请求体必须是 JSON 对象', 'invalid_request',
@@ -755,7 +779,9 @@ async def chat(body: Any) -> httpx.Response:
     if not isinstance(body.get('messages'), list) or not body['messages']:
         return _json_response(400, _oai_error(400, 'messages 不能为空', 'invalid_request',
                                               'invalid_request_error'))
+    body = dict(body)
     _lift_max_tokens(body)
+    _sanitize_model_params(body)
     if is_office_model(body.get('model')):
         return await _office({**body, 'model': xhx.OFFICE_MODEL})
     if not body.get('stream'):
