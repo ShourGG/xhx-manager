@@ -33,7 +33,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.2.1'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -60,6 +60,10 @@ XHX_APP_NAME = _env('XHX_APP_NAME', '商汤小浣熊客户端')
 #   auto —— 先试 llm/v2 原生流，失败再降级 v1 合成
 #   v2   —— 强制 llm/v2 原生流
 XHX_STREAM_MODE = _env('XHX_STREAM_MODE', 'v1').lower()
+# v1 合成流在提前发送 HTTP 200 + 心跳保活帧之前等待上游返回的秒数：
+# 高于常见慢失败窗口（默认 45s，支持环境变量调整），以便 4xx/5xx 能按真实状态码返回，
+# 让下游负载均衡/重试池可正常换路重试，而不是收到 200 空流。
+XHX_SYNTH_COMMIT_AFTER = max(5, _env_int('XHX_SYNTH_COMMIT_AFTER', 45))
 # 对话请求的读超时（秒）。思考型模型在 v1 非流式下要等整段生成完才返回，给足余量。
 XHX_CHAT_TIMEOUT = max(30, _env_int('XHX_CHAT_TIMEOUT', 600))
 # llm/v2 原生 SSE 流的单帧读超时（秒）：收到任意字节都会刷新，避免跨境死连接白挂 600 秒。

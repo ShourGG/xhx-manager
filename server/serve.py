@@ -53,12 +53,12 @@ def main() -> int:
     if is_ipv6_wildcard(args.host):
         # 自己建 socket 再交给 uvicorn：uvicorn 的 --host 路径无法表达双栈
         sock = make_dual_stack_socket(args.port)
-        config = uvicorn.Config('server.main:app', env_file=args.env_file)
+        config = uvicorn.Config('server.main:app', env_file=args.env_file, timeout_keep_alive=75)
         uvicorn.Server(config).run(sockets=[sock])
         return 0
 
     uvicorn.run('server.main:app', host=args.host, port=args.port,
-                env_file=args.env_file)
+                env_file=args.env_file, timeout_keep_alive=75)
     return 0
 
 

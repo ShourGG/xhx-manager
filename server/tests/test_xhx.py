@@ -1080,5 +1080,115 @@ class ErrorBrandingTest(unittest.TestCase):
         self.assertNotIn('小浣熊', err['message'])
         self.assertNotIn('小浣熊', xhxupstream._model_missing('x')['error']['message'])
 
+
+# ── 10) 流式假 200 治理、瞬时 502 换号重试与 Kimi K3 参数兼容 ─────────────
+
+class StreamReliabilityAndCompatTest(_TempDb):
+    def setUp(self) -> None:
+        super().setUp()
+        self.a = self._add('u1', '甲')
+        self.b = self._add('u2', '乙')
+        from server.main import app
+        self.client = TestClient(app)
+        self.key = keysvc.create_key('k')['key']
+
+    def test_kimi_k3_sampling_params_normalized_only_for_kimi(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_v1(_token, payload):
+            seen.append(dict(payload))
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            r1 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-kimi-k3-1-pro', 'temperature': 0.8, 'top_p': 0.7,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+            r2 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-deepseek-v4-1-flash-1017', 'temperature': 0.8, 'top_p': 0.7,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual((r1.status_code, r2.status_code), (200, 200))
+        self.assertEqual((seen[0]['temperature'], seen[0]['top_p']), (1, 0.95))
+        self.assertEqual((seen[1]['temperature'], seen[1]['top_p']), (0.8, 0.7))
+
+    def test_v1_retries_once_on_transient_502_or_connect_error_but_not_read_timeout(self) -> None:
+        tokens_502: list[str] = []
+
+        async def flaky_502(token, _payload):
+            tokens_502.append(token)
+            if len(tokens_502) == 1:
+                return 502, {'raw': '<html>502 Bad Gateway</html>'}
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', flaky_502):
+            r = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-x', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(tokens_502), 2)
+        self.assertNotEqual(tokens_502[0], tokens_502[1])
+
+        tokens_conn: list[str] = []
+
+        async def flaky_conn(token, _payload):
+            tokens_conn.append(token)
+            if len(tokens_conn) == 1:
+                raise httpx.ConnectTimeout('connect timed out')
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', flaky_conn):
+            r = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-x', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(tokens_conn), 2)
+
+        timeout_calls = 0
+
+        async def always_read_timeout(_token, _payload):
+            nonlocal timeout_calls
+            timeout_calls += 1
+            raise httpx.ReadTimeout('read timed out')
+
+        with mock.patch.object(xhx, 'chat_v1', always_read_timeout):
+            r = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-x', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(timeout_calls, 1, 'ReadTimeout 已耗时很久，不应再翻倍重试')
+
+    def test_late_synth_stream_error_records_real_failure_in_request_logs(self) -> None:
+        async def slow_fail(_token, _payload):
+            await asyncio.sleep(0.08)
+            return 400, {'error': {'message': 'Range of input length should be [1, 983616]',
+                                   'type': 'invalid_request_error'}}
+
+        with mock.patch.object(xhx, 'chat_v1', slow_fail), \
+                mock.patch.object(xhxupstream, 'stream_mode', return_value='v1'), \
+                mock.patch.object(xhxupstream, 'COMMIT_AFTER', 0.02):
+            r = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-qwen4-max', 'stream': True,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r.status_code, 200)
+        row = db.query_one('SELECT status, error, completion_tokens FROM request_logs ORDER BY id DESC LIMIT 1')
+        self.assertEqual(row['completion_tokens'], 0)
+        self.assertEqual(row['status'], 502, '上游非敏感词错误默认按 api_error 归为 502，不再伪装成 200 成功')
+        self.assertIn('Range of input length', row['error'] or '')
+
+
 if __name__ == '__main__':
     unittest.main()
