@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.2.4（2026-12-08）
+
+### Kimi K3 参数与多模态分块兼容兜底
+- **`sn-kimi-k3` `presence_penalty` 兼容归一**：在 `temperature=1`、`top_p=0.95`、`frequency_penalty=0` 基础上补充将非零 `presence_penalty` 归一为 `0`，消除上游 `invalid presence_penalty: only 0 is allowed for this model` 报错。
+- **`sn-kimi-k3` `reasoning_effort` 档位映射**：针对上游 Kimi K3 仅接受 `low` / `high` / `max` 的限制，自动将 OpenAI 风格的 `minimal` → `low`、`medium` → `high`、`xhigh` → `max`；当传 `none` 时移除 `reasoning_effort` 并在未显式指定 `thinking` 时转为 `thinking={"type": "disabled"}`（非 Kimi 模型保持原样透传）。
+- **多模态 `content` 分块无损归一与空文本块清洗**：在 `/v1/chat/completions` 小浣熊适配层将混入的 Responses 风格 `input_text` 分块无损转换为标准 `text` 分块（解决 `Content parts only support text, image_url and video_url`），并在多块内容（如图文混排）中自动剔除纯空串文本块 `{"type": "text", "text": ""}`（解决 Kimi 多模态接口 `Invalid request: text content is empty` 报错）。
+
 ## v1.2.3（2026-12-08）
 
 ### 下游协议边角兼容兜底

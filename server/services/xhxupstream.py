@@ -794,11 +794,22 @@ def _lift_max_tokens(body: dict) -> None:
 
 
 
-def _sanitize_model_params(body: dict) -> None:
-    """对上游模型组存在硬性采样参数限制的模型做兼容归一，避免下游客户端自定义参数直接吃 400。
+_KIMI_K3_EFFORT_MAP = {
+    'minimal': 'low',
+    'low': 'low',
+    'medium': 'high',
+    'high': 'high',
+    'xhigh': 'max',
+    'max': 'max',
+}
 
-    实测 sn-kimi-k3-1-pro 上游 LiteLLM 模型组在思考档位下强制要求 temperature=1、top_p=0.95、
-    frequency_penalty=0，下游传 0.8 温度或非零惩罚项会被直接拒绝。
+
+def _sanitize_model_params(body: dict) -> None:
+    """对上游模型组存在硬性采样参数与思考档位限制的模型做兼容归一，避免下游客户端自定义参数直接吃 400。
+
+    实测 sn-kimi-k3-1-pro 上游 LiteLLM 模型组强制要求 temperature=1、top_p=0.95、
+    frequency_penalty=0、presence_penalty=0，且 reasoning_effort 仅支持 low / high / max
+    （传 OpenAI 默认的 medium / minimal / xhigh / none 会直接报 400）。
     """
     model_l = str(body.get('model') or '').strip().lower()
     if 'kimi-k3' in model_l:
@@ -808,6 +819,16 @@ def _sanitize_model_params(body: dict) -> None:
             body['top_p'] = 0.95
         if 'frequency_penalty' in body and body['frequency_penalty'] not in (None, 0, 0.0):
             body['frequency_penalty'] = 0
+        if 'presence_penalty' in body and body['presence_penalty'] not in (None, 0, 0.0):
+            body['presence_penalty'] = 0
+        if 'reasoning_effort' in body and body['reasoning_effort'] is not None:
+            effort = str(body['reasoning_effort']).strip().lower()
+            if effort == 'none':
+                body.pop('reasoning_effort', None)
+                if 'thinking' not in body or body['thinking'] is None:
+                    body['thinking'] = {'type': 'disabled'}
+            elif effort in _KIMI_K3_EFFORT_MAP:
+                body['reasoning_effort'] = _KIMI_K3_EFFORT_MAP[effort]
 
 
 def _extract_part_image_url(part: dict) -> str:
@@ -834,7 +855,10 @@ def _sanitize_messages(body: dict) -> None:
     1. 伪图片引用降级：部分下游客户端会把历史图片剥成 `blobref:image/png;<sha256>` 内部哈希，
        不含真实图片字节，直发上游必吃 400（unsupported image url），并导致该会话后续每轮都报 400；
        将其降级为 `[image omitted: ...]` 文本块以保住多轮会话。
-    2. `/v1/chat/completions` 直通时的 `reasoning_content` 补位：DeepSeek / Kimi 思考模式下要求
+    2. 多模态分块兼容：将 Responses 风格的 `input_text` 分块无损归一为标准 `text` 分块；
+       当单条消息包含多个分块时，剔除其中夹杂的纯空文本块（`text == ""`），避免 Kimi 多模态接口报
+       `Invalid request: text content is empty`（若全部为空则至少保留首块，不删成空数组）。
+    3. `/v1/chat/completions` 直通时的 `reasoning_content` 补位：DeepSeek / Kimi 思考模式下要求
        带 `tool_calls`（或当前轮工具循环内）的 `assistant` 消息必须回传非空 `reasoning_content`
        （上游校验 `len > 0` 且不 trim）。若客户端改用 `reasoning` 字段则无损复制，若完全漏传则补单空格 `' '`；
        普通非工具对话与显式关闭思考的请求保持原样不注入。
@@ -872,7 +896,19 @@ def _sanitize_messages(body: dict) -> None:
                         new_parts.append({'type': 'text', 'text': f'[image omitted: {raw_url}]'})
                         content_changed = True
                         continue
+                    if part.get('type') == 'input_text' and 'text' in part:
+                        new_parts.append({'type': 'text', 'text': str(part.get('text') or '')})
+                        content_changed = True
+                        continue
                 new_parts.append(part)
+            if len(new_parts) > 1:
+                filtered = [
+                    p for p in new_parts
+                    if not (isinstance(p, dict) and p.get('type') == 'text' and str(p.get('text') or '') == '')
+                ]
+                if len(filtered) != len(new_parts):
+                    new_parts = filtered if filtered else [new_parts[0]]
+                    content_changed = True
             if content_changed:
                 cur = dict(cur)
                 cur['content'] = new_parts
