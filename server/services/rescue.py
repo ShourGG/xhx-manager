@@ -719,8 +719,8 @@ def remember(key: str, steps: list[int]) -> None:
 def remember_for_body(body: Any, steps: list[int]) -> str:
     if not steps:
         return ""
-    # 纯 system 结构/替换步骤（Step 2 拆句 / Step 4 纯 system 降级）记在全局 sys_key，其余会话内容相关步骤记在 conv_key
-    if steps in ([2], [4]):
+    # 仅 100% 无损的 Step 2 拆句记在全局 sys_key；具有破坏性的 Step 4 一律优先记在会话级 conv_key，防止跨会话污染其他客户端
+    if steps == [2]:
         sk = key_of(body)
         if sk:
             remember(sk, steps)
