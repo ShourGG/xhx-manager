@@ -59,6 +59,19 @@ def stream_mode() -> str:
     return mode if mode in MODES else 'v1'
 
 
+def stream_mode_for_model(model: str | None) -> str:
+    mode = stream_mode()
+    if mode == 'v1' and model:
+        model_l = model.strip().lower()
+        if model_l:
+            raw_patterns = str(getattr(config, 'XHX_AUTO_STREAM_MODELS', '') or '')
+            for pat in raw_patterns.split(','):
+                p = pat.strip().lower()
+                if p and p in model_l:
+                    return 'auto'
+    return mode
+
+
 # ── 响应构造 ─────────────────────────────────────────────────────────
 
 def _json_response(status: int, payload: Any, account: str = '') -> httpx.Response:
@@ -362,6 +375,17 @@ def _slices(text: str, n: int):
         yield text[i:i + n]
 
 
+def _content_slice_size(length: int) -> int:
+    """短回复细粒度切片（避免短文本只生成唯一单个 delta.content 帧），长文本放大步长减少序列化开销。"""
+    if 4 <= length <= 96:
+        return max(1, min(CONTENT_SLICE, (length + 3) // 4))
+    if 1 < length < 4:
+        return 1
+    if length > 8192:
+        return 128
+    return CONTENT_SLICE
+
+
 def synth_frames(completion: dict, model: str, include_usage: bool,
                  *, with_role: bool = True) -> list[bytes]:
     """把一次完整的补全结果切成标准 OpenAI 流式帧（含 [DONE]）。"""
@@ -384,7 +408,8 @@ def synth_frames(completion: dict, model: str, include_usage: bool,
         out.extend(chunk({'reasoning_content': p}) for p in _slices(reasoning, REASONING_SLICE))
     content = msg.get('content') or ''
     if isinstance(content, str) and content:
-        out.extend(chunk({'content': p}) for p in _slices(content, CONTENT_SLICE))
+        slice_n = _content_slice_size(len(content))
+        out.extend(chunk({'content': p}) for p in _slices(content, slice_n))
     for i, call in enumerate(msg.get('tool_calls') or []):
         if not isinstance(call, dict):
             continue
@@ -415,9 +440,9 @@ async def _synth_stream(body: dict) -> httpx.Response:
         status, payload, label = task.result()
         if status != 200:
             return _json_response(status, payload, label)
-        return _sse_response(_iter(synth_frames(payload, model, include_usage)), label)
+        return _sse_response(_paced_iter(synth_frames(payload, model, include_usage)), label)
 
-    # 还没结束：先回 200 + 心跳，结果出来再一次性切片发出
+    # 还没结束：先回 200 + 心跳，结果出来再分批平滑切片发出
     cid = f'chatcmpl-{uuid.uuid4().hex[:24]}'
     created = int(time.time())
 
@@ -439,7 +464,7 @@ async def _synth_stream(body: dict) -> httpx.Response:
                 yield _frame(payload if isinstance(payload, dict) else _oai_error(status, str(payload)))
                 yield DONE
                 return
-            for frame in synth_frames(payload, model, include_usage, with_role=False):
+            async for frame in _paced_iter(synth_frames(payload, model, include_usage, with_role=False)):
                 yield frame
         finally:
             if not task.done():
@@ -451,6 +476,26 @@ async def _synth_stream(body: dict) -> httpx.Response:
 async def _iter(frames: list[bytes]):
     for f in frames:
         yield f
+
+
+async def _paced_iter(frames: list[bytes]):
+    if not frames:
+        return
+    raw_pace = getattr(config, 'XHX_SYNTH_PACE_MS', 8)
+    pace_ms = max(0, int(8 if raw_pace is None else raw_pace))
+    if pace_ms <= 0 or len(frames) <= 2:
+        for f in frames:
+            yield f
+        return
+    yield frames[0]
+    mid = frames[1:-1]
+    batch_size = max(1, (len(mid) + 9) // 10)
+    delay = pace_ms / 1000.0
+    for i in range(0, len(mid), batch_size):
+        await asyncio.sleep(delay)
+        for f in mid[i:i + batch_size]:
+            yield f
+    yield frames[-1]
 
 
 # ── v2 原生流 ────────────────────────────────────────────────────────
@@ -957,7 +1002,7 @@ async def chat(body: Any) -> httpx.Response:
     if not body.get('stream'):
         status, payload, label = await _v1_call(body)
         return _json_response(status, payload, label)
-    mode = stream_mode()
+    mode = stream_mode_for_model(body.get('model'))
     if mode == 'v1':
         return await _synth_stream(body)
     return await _v2_stream(body, fallback=(mode == 'auto'))

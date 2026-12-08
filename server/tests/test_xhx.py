@@ -246,6 +246,32 @@ class SynthFramesTest(unittest.TestCase):
         frames = _frames(b''.join(xhxupstream.synth_frames(COMPLETION, 'sn-x', False)))
         self.assertTrue(all(f == '[DONE]' or f['choices'] for f in frames))
 
+    def test_short_text_splits_into_multiple_content_deltas_and_paced_iter_preserves_frames(self) -> None:
+        short_comp = {
+            'id': 'short-1',
+            'created': 1,
+            'model': 'sn-x',
+            'choices': [{'index': 0, 'finish_reason': 'stop',
+                         'message': {'role': 'assistant', 'content': 'Hello world!'}}],
+        }
+        raw_frames = xhxupstream.synth_frames(short_comp, 'sn-x', False)
+        parsed = _frames(b''.join(raw_frames))
+        content_deltas = [
+            f['choices'][0]['delta']['content']
+            for f in parsed
+            if f != '[DONE]' and f['choices'] and f['choices'][0]['delta'].get('content')
+        ]
+        self.assertGreaterEqual(len(content_deltas), 3, '短文本必须拆分为多个独立 delta.content 帧，不能只发单 chunk')
+        self.assertEqual(''.join(content_deltas), 'Hello world!')
+        self.assertEqual(xhxupstream._content_slice_size(9000), 128)
+
+        async def collect(pace_ms: int) -> list[bytes]:
+            with mock.patch.object(config, 'XHX_SYNTH_PACE_MS', pace_ms):
+                return [f async for f in xhxupstream._paced_iter(raw_frames)]
+
+        self.assertEqual(_run(collect(2)), raw_frames)
+        self.assertEqual(_run(collect(0)), raw_frames)
+
 
 class InProcessUpstreamTest(_TempDb):
     def setUp(self) -> None:
@@ -1453,6 +1479,82 @@ class StreamReliabilityAndCompatTest(_TempDb):
                 ],
             )
             self.assertEqual(mm_msgs[2]['content'], [{'type': 'text', 'text': ''}], '全空文本块至少保留一块，不删成空数组')
+
+    def test_auto_stream_models_routes_kimi_to_v2_with_fallback_while_deepseek_stays_v1(self) -> None:
+        def make_v2_sse() -> httpx.Response:
+            chunks = [
+                b'data: {"id":"v2-1","object":"chat.completion.chunk","created":1,"model":"sn-kimi-k3-1-pro",'
+                b'"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+                b'data: {"id":"v2-1","object":"chat.completion.chunk","created":1,"model":"sn-kimi-k3-1-pro",'
+                b'"choices":[{"index":0,"delta":{"content":"native-v2"},"finish_reason":null}]}\n\n',
+                b'data: {"id":"v2-1","object":"chat.completion.chunk","created":1,"model":"sn-kimi-k3-1-pro",'
+                b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+                b'data: [DONE]\n\n',
+            ]
+
+            async def gen():
+                for c in chunks:
+                    yield c
+
+            return httpx.Response(200, headers={'content-type': 'text/event-stream; charset=utf-8'}, content=gen())
+
+        v2_ok = mock.AsyncMock(side_effect=lambda _tok, _pl: make_v2_sse())
+        v1_mock = mock.AsyncMock(return_value=(200, COMPLETION))
+
+        with mock.patch.object(config, 'XHX_AUTO_STREAM_MODELS', 'kimi-k3'), \
+                mock.patch.object(xhxupstream, 'stream_mode', return_value='v1'), \
+                mock.patch.object(xhx, 'chat_v2_open', v2_ok), \
+                mock.patch.object(xhx, 'chat_v1', v1_mock):
+            # 1) 命中 XHX_AUTO_STREAM_MODELS 的 kimi-k3 流式请求自动走 chat_v2_open 真流
+            r_kimi = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-kimi-k3-1-pro', 'stream': True,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+            self.assertEqual(r_kimi.status_code, 200, r_kimi.text)
+            self.assertIn(b'native-v2', r_kimi.content)
+            self.assertEqual(v2_ok.await_count, 1)
+            v1_mock.assert_not_awaited()
+
+            # 2) 同环境下未命中的 sn-deepseek-v4-1-flash-1017 流式请求仍直走 chat_v1
+            r_ds = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-deepseek-v4-1-flash-1017', 'stream': True,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+            self.assertEqual(r_ds.status_code, 200, r_ds.text)
+            self.assertEqual(_frames(r_ds.content)[-1], '[DONE]')
+            self.assertEqual(v2_ok.await_count, 1, 'deepseek 不应触发 chat_v2_open')
+            self.assertEqual(v1_mock.await_count, 1)
+
+        # 3) 当 kimi-k3 走 v2 遭遇 200109 账号受限时，自动无感降级到 chat_v1 合成流
+        def make_200109() -> httpx.Response:
+            return httpx.Response(
+                400,
+                headers={'content-type': 'application/json'},
+                content=json.dumps({
+                    'error': {'message': '检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]'},
+                }).encode('utf-8'),
+            )
+
+        v2_blocked = mock.AsyncMock(side_effect=lambda _tok, _pl: make_200109())
+        v1_fallback = mock.AsyncMock(return_value=(200, COMPLETION))
+        with mock.patch.object(config, 'XHX_AUTO_STREAM_MODELS', 'kimi-k3'), \
+                mock.patch.object(xhxupstream, 'stream_mode', return_value='v1'), \
+                mock.patch.object(xhx, 'chat_v2_open', v2_blocked), \
+                mock.patch.object(xhx, 'chat_v1', v1_fallback):
+            r_fb = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-kimi-k3-1-pro', 'stream': True,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r_fb.status_code, 200, r_fb.text)
+        self.assertEqual(_frames(r_fb.content)[-1], '[DONE]')
+        self.assertGreaterEqual(v2_blocked.await_count, 1)
+        self.assertEqual(v1_fallback.await_count, 1, '所有候选账号 v2 受限后必须降级 chat_v1 成功返回')
 
 
 if __name__ == '__main__':

@@ -236,3 +236,99 @@ class RescuePr301Test(_TempDb):
             self.assertIsNotNone(rescue.apply_step(body, 3), '无损搬家在严格模式下仍可用')
             for destructive_step in (4, 5, 6, 7, 8):
                 self.assertIsNone(rescue.apply_step(body, destructive_step))
+
+    def test_step4_destructive_rescue_never_pollutes_other_conversations(self) -> None:
+        shared_tools = [{
+            'type': 'function',
+            'function': {
+                'name': 'run_cmd',
+                'description': 'Execute workspace command',
+                'parameters': {'type': 'object', 'properties': {}},
+            },
+        }]
+        session_a_turn1 = {
+            'model': 'sn-x',
+            'stream': False,
+            'tools': shared_tools,
+            'messages': [
+                {'role': 'system', 'content': 'SHARED-AGENT-RULES. Always follow workspace instructions.\nx-anthropic-billing-header: req-a1'},
+                {'role': 'user', 'content': 'session-A-trigger: BLOCK-WITH-SHARED-SYS'},
+            ],
+        }
+        session_a_turn2 = {
+            'model': 'sn-x',
+            'stream': False,
+            'tools': shared_tools,
+            'messages': [
+                {'role': 'system', 'content': 'SHARED-AGENT-RULES. Always follow workspace instructions.\nx-anthropic-billing-header: req-a2'},
+                {'role': 'user', 'content': 'session-A-trigger: BLOCK-WITH-SHARED-SYS'},
+                {'role': 'assistant', 'content': 'checked'},
+                {'role': 'user', 'content': 'continue'},
+            ],
+        }
+        other_client_session = {
+            'model': 'sn-x',
+            'stream': False,
+            'tools': shared_tools,
+            'messages': [
+                {'role': 'system', 'content': 'SHARED-AGENT-RULES. Always follow workspace instructions.\nx-anthropic-billing-header: req-b1'},
+                {'role': 'user', 'content': 'independent clean task: write unit tests'},
+            ],
+        }
+
+        self.assertEqual(
+            rescue.key_of(session_a_turn1),
+            rescue.key_of(other_client_session),
+            '同款客户端的全局 sys_key 相同',
+        )
+        self.assertNotEqual(
+            rescue.conv_key_of(session_a_turn1),
+            rescue.conv_key_of(other_client_session),
+            '不同会话的首条 user 不同，conv_key 必须隔离',
+        )
+
+        seen_payloads: list[dict] = []
+
+        async def fake_v1(_token, payload):
+            seen_payloads.append(json.loads(json.dumps(payload)))
+            blob = json.dumps(payload['messages'], ensure_ascii=False)
+            if 'SHARED-AGENT-RULES' in blob and 'BLOCK-WITH-SHARED-SYS' in blob:
+                return 400, {'code': 100041, 'biz_code': 'COMMON_SENSITIVE_WORDS'}
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            # 1) 会话 A 首轮撞上组合误报，爬坡至 Step 4 救回并记录会话级记忆
+            st_a1, _, _ = _run(xhxupstream._v1_call(session_a_turn1))
+            self.assertEqual(st_a1, 200)
+            self.assertIsNone(
+                rescue.lookup(rescue.key_of(session_a_turn1)),
+                '破坏性 Step 4 严禁写入全局 sys_key',
+            )
+            self.assertEqual(
+                rescue.lookup_for_body(session_a_turn2),
+                (rescue.conv_key_of(session_a_turn1), [4]),
+                '同会话续轮必须命中 conv_key 下的 Step 4 记忆',
+            )
+            self.assertIsNone(
+                rescue.lookup_for_body(other_client_session),
+                '共享相同 system + tools 的其他独立会话绝不能被污染命中 Step 4',
+            )
+
+            # 2) 会话 A 续轮：命中自身 conv_key 记忆，1 次请求直出
+            seen_payloads.clear()
+            st_a2, _, _ = _run(xhxupstream._v1_call(session_a_turn2))
+            self.assertEqual(st_a2, 200)
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertEqual(seen_payloads[0]['messages'][0]['content'], rescue.NEUTRAL_SYSTEM)
+
+            # 3) 另一独立会话：完整保留原始 system 提示词，1 次请求直出
+            seen_payloads.clear()
+            st_b1, _, _ = _run(xhxupstream._v1_call(other_client_session))
+            self.assertEqual(st_b1, 200)
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertIn('SHARED-AGENT-RULES', seen_payloads[0]['messages'][0]['content'])
+
+        # 4) 100% 无损的 Step 2 拆句仍允许写入全局 sys_key
+        remembered_key = rescue.remember_for_body(other_client_session, [2])
+        self.assertEqual(remembered_key, rescue.key_of(other_client_session))
+        self.assertEqual(rescue.lookup(rescue.key_of(other_client_session)), [2])
