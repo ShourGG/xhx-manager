@@ -1260,6 +1260,101 @@ class StreamReliabilityAndCompatTest(_TempDb):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertGreaterEqual(len(calls), 2, '阿里英文审核提示应当进入 8 阶无损脱敏救援')
 
+    def test_kimi_frequency_penalty_blobref_degrade_reasoning_backfill_and_two_hop_502_retry(self) -> None:
+        c = self._add('u3', '丙')
+        self.assertIsNotNone(c)
+        seen: list[dict] = []
+
+        async def fake_v1(_token, payload):
+            seen.append(json.loads(json.dumps(payload)))
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            # 1) Kimi K3 frequency_penalty 归 0 + blobref: 伪图片降级为文本块（正常 data:image 保持原样）
+            r1 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-kimi-k3-1-pro',
+                    'frequency_penalty': 0.5,
+                    'messages': [{
+                        'role': 'user',
+                        'content': [
+                            {'type': 'text', 'text': 'look'},
+                            {'type': 'image_url', 'image_url': {'url': 'blobref:image/png;90b3cdf2'}},
+                            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+                        ],
+                    }],
+                },
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            self.assertEqual(seen[-1]['frequency_penalty'], 0)
+            parts = seen[-1]['messages'][0]['content']
+            self.assertEqual(parts[1], {'type': 'text', 'text': '[image omitted: blobref:image/png;90b3cdf2]'})
+            self.assertEqual(parts[2]['type'], 'image_url')
+
+            # 2) /v1/chat/completions 直通时：tool_calls 缺 reasoning_content 自动补位，普通 assistant 不乱加
+            r2 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-deepseek-v4-1-flash-1017',
+                    'frequency_penalty': 0.5,
+                    'messages': [
+                        {'role': 'user', 'content': 'q1'},
+                        {'role': 'assistant', 'content': 'plain reply'},
+                        {'role': 'user', 'content': 'q2'},
+                        {
+                            'role': 'assistant',
+                            'content': '',
+                            'tool_calls': [{'id': 'c1', 'type': 'function',
+                                            'function': {'name': 'ls', 'arguments': '{}'}}],
+                        },
+                        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'ok'},
+                        {
+                            'role': 'assistant',
+                            'content': '',
+                            'reasoning': 'from-alt-field',
+                            'tool_calls': [{'id': 'c2', 'type': 'function',
+                                            'function': {'name': 'pwd', 'arguments': '{}'}}],
+                        },
+                        {'role': 'tool', 'tool_call_id': 'c2', 'content': '/tmp'},
+                    ],
+                },
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            self.assertEqual(seen[-1]['frequency_penalty'], 0.5, '非 Kimi 模型不应篡改 frequency_penalty')
+            out_msgs = seen[-1]['messages']
+            self.assertNotIn('reasoning_content', out_msgs[1], '普通历史 assistant 回复不应凭空注入 reasoning_content')
+            self.assertEqual(out_msgs[3]['reasoning_content'], ' ', '缺失 reasoning_content 的 tool_calls 应补单空格占位')
+            self.assertEqual(out_msgs[5]['reasoning_content'], 'from-alt-field', '已有 reasoning 字段应无损复制到 reasoning_content')
+
+        # 3) 商汤假 200 兜底问候语信封连续撞 2 个号时，第 3 个号仍能救回 200
+        attempts: list[str] = []
+        bogus_envelope = {
+            'data': {
+                'id': '18ef-bogus',
+                'choices': [{'index': 0, 'role': 'assistant', 'message': '嗨，你好！我是商汤小浣熊'}],
+            }
+        }
+
+        async def two_bogus_then_ok(token, _payload):
+            attempts.append(token)
+            if len(attempts) <= 2:
+                return 200, bogus_envelope
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', two_bogus_then_ok):
+            r3 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-deepseek-v4-1-flash-1017',
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), 3)
+
 
 if __name__ == '__main__':
     unittest.main()

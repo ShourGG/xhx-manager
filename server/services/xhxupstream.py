@@ -305,8 +305,8 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
             last = (502, err_payload, label)
             if (isinstance(exc, httpx.TransportError)
                     and not isinstance(exc, httpx.ReadTimeout)
-                    and len(tried) < 2):
-                logger.warning('llm/v1 传输波动（%s），换账号重试一次', err_text(exc))
+                    and len(tried) < 3):
+                logger.warning('llm/v1 传输波动（%s），换账号重试（第 %d 次）', err_text(exc), len(tried))
                 continue
             return 502, err_payload, label
         finally:
@@ -320,8 +320,8 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
         if kind == 'model':
             xhxaccounts.block_model(acct['id'], model)
             continue
-        if status in (502, 503, 504) and len(tried) < 2:
-            logger.warning('llm/v1 上游瞬时 %d（%s），换账号重试一次', status, label)
+        if status in (502, 503, 504) and len(tried) < 3:
+            logger.warning('llm/v1 上游瞬时 %d（%s），换账号重试（第 %d 次）', status, label, len(tried))
             continue
         break
     return last
@@ -797,8 +797,8 @@ def _lift_max_tokens(body: dict) -> None:
 def _sanitize_model_params(body: dict) -> None:
     """对上游模型组存在硬性采样参数限制的模型做兼容归一，避免下游客户端自定义参数直接吃 400。
 
-    实测 sn-kimi-k3-1-pro 上游 LiteLLM 模型组在思考档位下强制要求 temperature=1、top_p=0.95，
-    下游传 0.8 等常规温度会被直接拒绝。
+    实测 sn-kimi-k3-1-pro 上游 LiteLLM 模型组在思考档位下强制要求 temperature=1、top_p=0.95、
+    frequency_penalty=0，下游传 0.8 温度或非零惩罚项会被直接拒绝。
     """
     model_l = str(body.get('model') or '').strip().lower()
     if 'kimi-k3' in model_l:
@@ -806,6 +806,100 @@ def _sanitize_model_params(body: dict) -> None:
             body['temperature'] = 1
         if 'top_p' in body and body['top_p'] is not None and body['top_p'] != 0.95:
             body['top_p'] = 0.95
+        if 'frequency_penalty' in body and body['frequency_penalty'] not in (None, 0, 0.0):
+            body['frequency_penalty'] = 0
+
+
+def _extract_part_image_url(part: dict) -> str:
+    kind = part.get('type')
+    if kind == 'image_url':
+        iu = part.get('image_url')
+        if isinstance(iu, dict):
+            return str(iu.get('url') or '')
+        if isinstance(iu, str):
+            return iu
+    elif kind == 'input_image':
+        iu = part.get('image_url')
+        if isinstance(iu, dict):
+            return str(iu.get('url') or '')
+        if isinstance(iu, str):
+            return iu
+        return str(part.get('url') or '')
+    return ''
+
+
+def _sanitize_messages(body: dict) -> None:
+    """小浣熊出站前的消息级兼容兜底（不改网关透传层，仅在小浣熊适配层生效）：
+
+    1. 伪图片引用降级：部分下游客户端会把历史图片剥成 `blobref:image/png;<sha256>` 内部哈希，
+       不含真实图片字节，直发上游必吃 400（unsupported image url），并导致该会话后续每轮都报 400；
+       将其降级为 `[image omitted: ...]` 文本块以保住多轮会话。
+    2. `/v1/chat/completions` 直通时的 `reasoning_content` 补位：DeepSeek / Kimi 思考模式下要求
+       带 `tool_calls`（或当前轮工具循环内）的 `assistant` 消息必须回传非空 `reasoning_content`
+       （上游校验 `len > 0` 且不 trim）。若客户端改用 `reasoning` 字段则无损复制，若完全漏传则补单空格 `' '`；
+       普通非工具对话与显式关闭思考的请求保持原样不注入。
+    """
+    msgs = body.get('messages')
+    if not isinstance(msgs, list) or not msgs:
+        return
+
+    thinking = body.get('thinking')
+    thinking_disabled = (
+        (isinstance(thinking, dict) and str(thinking.get('type') or '').strip().lower() == 'disabled')
+        or str(body.get('reasoning_effort') or '').strip().lower() == 'none'
+    )
+
+    last_user_idx = -1
+    for idx, m in enumerate(msgs):
+        if isinstance(m, dict) and m.get('role') == 'user':
+            last_user_idx = idx
+
+    changed = False
+    new_msgs: list[Any] = []
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            new_msgs.append(m)
+            continue
+        cur = m
+        content = cur.get('content')
+        if isinstance(content, list):
+            content_changed = False
+            new_parts: list[Any] = []
+            for part in content:
+                if isinstance(part, dict):
+                    raw_url = _extract_part_image_url(part).strip()
+                    if raw_url.lower().startswith('blobref:'):
+                        new_parts.append({'type': 'text', 'text': f'[image omitted: {raw_url}]'})
+                        content_changed = True
+                        continue
+                new_parts.append(part)
+            if content_changed:
+                cur = dict(cur)
+                cur['content'] = new_parts
+                changed = True
+
+        if cur.get('role') == 'assistant':
+            rc = cur.get('reasoning_content')
+            has_rc = isinstance(rc, str) and len(rc) > 0
+            if not has_rc:
+                r_alt = cur.get('reasoning')
+                if isinstance(r_alt, str) and len(r_alt) > 0:
+                    if cur is m:
+                        cur = dict(cur)
+                    cur['reasoning_content'] = r_alt
+                    changed = True
+                elif (not thinking_disabled) and (
+                    bool(cur.get('tool_calls')) or (last_user_idx >= 0 and idx > last_user_idx)
+                ):
+                    if cur is m:
+                        cur = dict(cur)
+                    cur['reasoning_content'] = ' '
+                    changed = True
+
+        new_msgs.append(cur)
+
+    if changed:
+        body['messages'] = new_msgs
 
 
 async def chat(body: Any) -> httpx.Response:
@@ -821,6 +915,7 @@ async def chat(body: Any) -> httpx.Response:
     body = dict(body)
     _lift_max_tokens(body)
     _sanitize_model_params(body)
+    _sanitize_messages(body)
     if is_office_model(body.get('model')):
         return await _office({**body, 'model': xhx.OFFICE_MODEL})
     if not body.get('stream'):

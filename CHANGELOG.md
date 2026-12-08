@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.2.3（2026-12-08）
+
+### 下游协议边角兼容兜底
+- **`blobref:` 伪图片引用无损降级**：当下游客户端把已剥离字节的内部缓存图片占位符（`blobref:image/...`）发往上游时，自动降级替换为 `[image omitted: blobref:...]` 文本块（正常 `https://` 与 `data:image/...` 原样保留），避免多轮对话因一条失效图片引用永久 `400`。
+- **`/v1/chat/completions` 思考模式 `reasoning_content` 自动补位**：当直通请求中带 `tool_calls` 或处于当前工具循环内的 `assistant` 消息缺失 `reasoning_content` 时，优先无损复制 `reasoning` 字段，仍为空则自动补单空格 `' '` 占位以通过上游思考模式校验（普通非工具对话与显式关闭思考的请求保持原样）。
+- **`sn-kimi-k3` `frequency_penalty` 兼容归一**：在 `temperature=1`、`top_p=0.95` 基础上补充将非零 `frequency_penalty` 归一为 `0`，消除上游 `frequency_penalty only 0 is allowed` 报错。
+- **`llm/v1` 瞬时 `502/503/504`（含兜底问候语信封）换号重试提升至 2 次**：最多跨 3 个健康账号重试，进一步压低上游偶发假 `200` 兜底信封漏网率。
+
 ## v1.2.2（2026-12-08）
 
 ### 协议兼容与误报恢复增强
