@@ -284,6 +284,20 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
     return gateway._oai_error(message, status, err_type, code, hint)
 
 
+def _upstream_error_meta(data: object, status: int) -> tuple[str, str | None]:
+    """保留上游 OpenAI 错误体里的 type 与 code（如 context_length_exceeded），避免客户端丢失压缩信号。"""
+    default_type = 'invalid_request_error' if status in (400, 422) else 'api_error'
+    if isinstance(data, dict) and isinstance(data.get('error'), dict):
+        err = data['error']
+        et = err.get('type')
+        ec = err.get('code')
+        return (
+            et.strip() if isinstance(et, str) and et.strip() else default_type,
+            str(ec).strip() if ec is not None and str(ec).strip() else None,
+        )
+    return default_type, None
+
+
 def _upstream_error_text(data: object, resp: object = None,
                          *, fallback: str = '') -> str:
     """从上游错误体里取出人可读的原因（拿不到就退回原文/默认文案）。
@@ -1793,7 +1807,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 trace_id=trace_id, client_response=client_doc,
             )
             if resp.status_code >= 400:
+                err_type, err_code = _upstream_error_meta(data, resp.status_code)
                 return _failed(_upstream_error_text(data, resp), resp.status_code,
+                               err_type=err_type, code=err_code,
                                hint=gateway._error_hint(data))
             if not isinstance(data, dict):
                 # 200 但响应体不是 JSON：不能当作「成功但空回答」返回——那正是
@@ -1858,17 +1874,20 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         finally:
             await resp.aclose()
             await client.aclose()
-        text = raw.decode('utf-8', errors='replace')[:500]
+        full_text = raw.decode('utf-8', errors='replace')
+        text = full_text[:500]
         parsed = None
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(full_text)
         except ValueError:
             pass
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
                         ua, text, True)
+        err_type, err_code = _upstream_error_meta(parsed, resp.status_code)
         return _failed(_upstream_error_text(parsed, None, fallback=text),
-                       resp.status_code, hint=gateway._error_hint(parsed))
+                       resp.status_code, err_type=err_type, code=err_code,
+                       hint=gateway._error_hint(parsed))
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -1882,6 +1901,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
             defer_finish=True)
         error_text: str | None = None
+        error_code: str = 'upstream_error'
         first_token_ms: int | None = None
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
@@ -1942,6 +1962,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     err_obj = obj.get('error')
                     if isinstance(err_obj, dict) and not obj.get('choices'):
                         msg = err_obj.get('message')
+                        if isinstance(err_obj.get('code'), str) and err_obj['code'].strip():
+                            error_code = err_obj['code'].strip()
                         error_text = str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
                         # response.failed 的 error.message 发给客户端，那里只有
@@ -1973,7 +1995,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'status': 'failed',
                         'model': model,
                         'output': translator.items,
-                        'error': {'code': 'upstream_error', 'message': error_text},
+                        'error': {'code': error_code, 'message': error_text},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))
