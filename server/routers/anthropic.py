@@ -1096,12 +1096,15 @@ async def messages(request: Request):
             )
             if resp.status_code >= 400:
                 msg = ''
+                err_type = 'invalid_request_error' if resp.status_code in (400, 422) else 'api_error'
                 if isinstance(data, dict):
                     err_obj = data.get('error')
+                    if isinstance(err_obj, dict) and isinstance(err_obj.get('type'), str) and err_obj['type'].strip():
+                        err_type = err_obj['type'].strip()
                     msg = str(err_obj.get('message') if isinstance(err_obj, dict) else err_obj) or str(data)[:300]
                 else:
                     msg = resp.text[:300]
-                return _err(msg, resp.status_code, 'api_error',
+                return _err(msg, resp.status_code, err_type,
                             hint=gateway._error_hint(data))
             # 复用上面为抓包算好的那份：翻译一次就够，重复翻译既慢又可能
             # 因为两次取值不同（例如时间戳字段）而在界面上与实际的响应对不上。

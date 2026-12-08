@@ -84,33 +84,63 @@ def _oai_error(status: int, message: str, code: str = 'upstream_error',
     return {'error': err}
 
 
-_SENSITIVE_CODES = frozenset({'100041', '11128', '11', '128', 'content_blocked', 'content_filter'})
+_SENSITIVE_CODES = frozenset({
+    '100041', '11128', '11', '128',
+    'content_blocked', 'content_filter', 'data_inspection_failed', 'inappropriate_content',
+})
 _SENSITIVE_HINTS = (
     'sensitive_words', 'content_filter', 'content_blocked', 'blocked by security policy',
+    'inappropriate content', 'data_inspection_failed',
     '内容审核', '审核未通过', '敏感词', '敏感内容', '违规内容',
+)
+_CONTEXT_LENGTH_HINTS = (
+    'range of input length should be',
+    'input tokens exceed',
+    'input token length too long',
+    'contextwindowexceedederror',
+    'context_length_exceeded',
+    'maximum context length',
+    'prompt is too long',
+    'request_too_large',
+    'string_above_max_length',
 )
 
 
+def _error_msg_lower(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ''
+    err = payload.get('error') if isinstance(payload.get('error'), dict) else payload
+    return ' '.join(str(x or '') for x in (
+        err.get('message'), err.get('msg'), err.get('details'), err.get('code'),
+        payload.get('message'), payload.get('msg'), payload.get('code'),
+    )).lower()
+
+
 def _is_sensitive(payload: Any, status: int = 400) -> bool:
-    """上游内容审核拦截（含 100041 / 11128 / 无 code 纯中文审核文案）。"""
+    """上游内容审核拦截（含 100041 / 11128 / 阿里百炼英文审核 / 无 code 纯中文审核文案）。"""
     if not isinstance(payload, dict):
         return False
     err = payload.get('error') if isinstance(payload.get('error'), dict) else payload
     st_obj = payload.get('status') if isinstance(payload.get('status'), dict) else {}
     for c in (err.get('code'), payload.get('code'), st_obj.get('code')):
-        if c is not None and str(c) in _SENSITIVE_CODES:
+        if c is not None and str(c).lower() in _SENSITIVE_CODES:
             return True
     biz = str(err.get('biz_code') or payload.get('biz_code') or '').upper()
-    if 'SENSITIVE' in biz or 'CONTENT_FILTER' in biz:
+    if 'SENSITIVE' in biz or 'CONTENT_FILTER' in biz or 'DATA_INSPECTION' in biz:
         return True
     if status in (400, 403, 422, 502):
-        msg = ' '.join(str(x or '') for x in (
-            err.get('message'), err.get('msg'), err.get('details'),
-            payload.get('message'), payload.get('msg'),
-        )).lower()
+        msg = _error_msg_lower(payload)
         if any(h in msg for h in _SENSITIVE_HINTS):
             return True
     return False
+
+
+def _is_context_length_exceeded(payload: Any, status: int = 400) -> bool:
+    """识别各家模型（Qwen / DeepSeek / Kimi）非标准的上下文超限错误文案。"""
+    if status not in (400, 413, 422) or not isinstance(payload, dict):
+        return False
+    msg = _error_msg_lower(payload)
+    return any(h in msg for h in _CONTEXT_LENGTH_HINTS)
 
 
 def _upstream_error(status: int, payload: Any) -> dict:
@@ -118,9 +148,18 @@ def _upstream_error(status: int, payload: Any) -> dict:
     if _is_sensitive(payload, status):
         return _oai_error(status, '请求内容触发了上游内容审核（敏感词），请修改后重试',
                           'content_filter', 'invalid_request_error', payload)
+    if _is_context_length_exceeded(payload, status):
+        return _oai_error(
+            status,
+            f"This model's maximum context length is exceeded (prompt is too long): 上游：{xhx.error_message(status, payload)}",
+            'context_length_exceeded',
+            'invalid_request_error',
+            payload,
+        )
     kind = xhx.classify_failure(status, payload)
+    default_type = 'invalid_request_error' if status in (400, 422) else 'api_error'
     err_type = {'auth': 'authentication_error', 'rate': 'rate_limit_error',
-                'quota': 'insufficient_quota', 'model': 'invalid_request_error'}.get(kind, 'api_error')
+                'quota': 'insufficient_quota', 'model': 'invalid_request_error'}.get(kind, default_type)
     code = {'model': 'model_not_found', 'rate': 'rate_limit_exceeded',
             'quota': 'insufficient_quota', 'auth': 'upstream_auth_failed'}.get(kind, 'upstream_error')
     return _oai_error(status, f'上游：{xhx.error_message(status, payload)}', code, err_type, payload)

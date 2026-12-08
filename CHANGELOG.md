@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.2.2（2026-12-08）
+
+### 协议兼容与误报恢复增强
+- **上下文超限错误标准码归一（`context_length_exceeded`）**：识别 Qwen（`Range of input length should be [1, 983616]`）、Kimi（`Input token length too long`）及 DeepSeek（`Input tokens exceed` / `ContextWindowExceededError`）的非标上下文超限报错，统一转换为 OpenAI 标准 `type="invalid_request_error"`、`code="context_length_exceeded"`（附带 `prompt is too long` 提示），并在 `/v1/responses` 与 `/v1/messages` 完整保留上游错误码（修复 `responses` 流式错误体超 500 字节时先截断再解析导致丢失 `code` 的问题），使 Codex CLI / Claude Code 自动触发上下文压缩而不再原地死循环重试。
+- **阿里百炼英文内容审核并入 8 阶救援**：将 `sn-qwen4-max` 等模型返回的 `Input text data may contain inappropriate content.` 与 `data_inspection_failed` 纳入敏感词误报识别词表，自动触发 8 阶无损优先脱敏救援与会话记忆重放。
+
 ## v1.2.1（2026-12-07）
 
 ### 稳定性与兼容性修复

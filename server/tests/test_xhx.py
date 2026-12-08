@@ -1186,8 +1186,79 @@ class StreamReliabilityAndCompatTest(_TempDb):
         self.assertEqual(r.status_code, 200)
         row = db.query_one('SELECT status, error, completion_tokens FROM request_logs ORDER BY id DESC LIMIT 1')
         self.assertEqual(row['completion_tokens'], 0)
-        self.assertEqual(row['status'], 502, '上游非敏感词错误默认按 api_error 归为 502，不再伪装成 200 成功')
+        self.assertEqual(row['status'], 400, '上下文超限属于客户端请求越界，应按 400 记账而不是伪装成 200 或 502')
         self.assertIn('Range of input length', row['error'] or '')
+        self.assertIn('context_length_exceeded', row['error'] or '')
+
+    def test_context_length_exceeded_maps_to_standard_code_across_protocols(self) -> None:
+        long_litellm_msg = (
+            "litellm.BadRequestError: OpenAIException - Range of input length should be [1, 983616]\n\n"
+            "LiteLLM: model group 'sn-qwen4-max' failed with the error above and no fallback model group "
+            "was found for it, so the request was not retried on another model. " + ("padding-" * 40)
+        )
+        fake = mock.AsyncMock(return_value=(400, {'error': {'message': long_litellm_msg}}))
+        with mock.patch.object(xhx, 'chat_v1', fake), \
+                mock.patch.object(xhxupstream, 'stream_mode', return_value='v1'):
+            # 1) Chat Completions
+            r_chat = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-qwen4-max', 'stream': True,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+            self.assertEqual(r_chat.status_code, 400)
+            err_chat = r_chat.json()['error']
+            self.assertEqual(err_chat['code'], 'context_length_exceeded')
+            self.assertEqual(err_chat['type'], 'invalid_request_error')
+            self.assertIn('prompt is too long', err_chat['message'])
+
+            # 2) Responses API（流式开流前超过 500 字节的错误 JSON 也必须完整保留 code）
+            r_resp = self.client.post(
+                '/v1/responses',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={'model': 'sn-qwen4-max', 'stream': True, 'input': 'hi'},
+            )
+            self.assertEqual(r_resp.status_code, 400)
+            err_resp = r_resp.json()['error']
+            self.assertEqual(err_resp['code'], 'context_length_exceeded')
+            self.assertEqual(err_resp['type'], 'invalid_request_error')
+
+            # 3) Anthropic Messages API（非流式返回 invalid_request_error + prompt is too long）
+            r_anth = self.client.post(
+                '/v1/messages',
+                headers={'x-api-key': self.key, 'anthropic-version': '2023-06-01'},
+                json={'model': 'sn-qwen4-max', 'max_tokens': 64,
+                      'messages': [{'role': 'user', 'content': 'hi'}]},
+            )
+            self.assertEqual(r_anth.status_code, 400)
+            self.assertEqual(r_anth.json()['error']['type'], 'invalid_request_error')
+            self.assertIn('prompt is too long', r_anth.json()['error']['message'])
+
+    def test_qwen_english_inappropriate_content_triggers_rescue_ladder(self) -> None:
+        calls: list[dict] = []
+
+        async def fake_v1(_token, payload):
+            calls.append(dict(payload))
+            if len(calls) == 1:
+                return 400, {'error': {
+                    'message': "litellm.BadRequestError: OpenAIException - Input text data may contain inappropriate content.\n\nLiteLLM: model group 'sn-qwen4-max' failed",
+                }}
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            r = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-qwen4-max',
+                    'messages': [
+                        {'role': 'system', 'content': 'First rule. Second rule.'},
+                        {'role': 'user', 'content': 'check reverse proxy'},
+                    ],
+                },
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertGreaterEqual(len(calls), 2, '阿里英文审核提示应当进入 8 阶无损脱敏救援')
 
 
 if __name__ == '__main__':
