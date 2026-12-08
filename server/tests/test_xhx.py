@@ -1355,6 +1355,105 @@ class StreamReliabilityAndCompatTest(_TempDb):
         self.assertEqual(len(attempts), 3)
         self.assertEqual(len(set(attempts)), 3)
 
+    def test_kimi_k3_presence_penalty_reasoning_effort_and_multimodal_parts_compat(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_v1(_token, payload):
+            seen.append(json.loads(json.dumps(payload)))
+            return 200, COMPLETION
+
+        with mock.patch.object(xhx, 'chat_v1', fake_v1):
+            # 1) Kimi K3 presence_penalty -> 0，且 reasoning_effort 各档位映射符合预期
+            for raw_effort, expected_effort in (
+                ('minimal', 'low'),
+                ('medium', 'high'),
+                ('xhigh', 'max'),
+                ('HIGH', 'high'),
+            ):
+                r = self.client.post(
+                    '/v1/chat/completions',
+                    headers={'Authorization': f'Bearer {self.key}'},
+                    json={
+                        'model': 'sn-kimi-k3-1-pro',
+                        'presence_penalty': 0.6,
+                        'reasoning_effort': raw_effort,
+                        'messages': [{'role': 'user', 'content': 'hi'}],
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(seen[-1]['presence_penalty'], 0)
+                self.assertEqual(seen[-1]['reasoning_effort'], expected_effort)
+
+            # 2) Kimi K3 reasoning_effort='none' -> 移除 reasoning_effort 并补 thinking={'type': 'disabled'}
+            r_none = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-kimi-k3-1-pro',
+                    'reasoning_effort': 'none',
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                },
+            )
+            self.assertEqual(r_none.status_code, 200, r_none.text)
+            self.assertNotIn('reasoning_effort', seen[-1])
+            self.assertEqual(seen[-1]['thinking'], {'type': 'disabled'})
+
+            # 3) 非 Kimi 模型（如 sn-deepseek-v4-1-flash-1017）不篡改 presence_penalty 与 reasoning_effort='medium'
+            r_other = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-deepseek-v4-1-flash-1017',
+                    'presence_penalty': 0.6,
+                    'reasoning_effort': 'medium',
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                },
+            )
+            self.assertEqual(r_other.status_code, 200, r_other.text)
+            self.assertEqual(seen[-1]['presence_penalty'], 0.6)
+            self.assertEqual(seen[-1]['reasoning_effort'], 'medium')
+            self.assertNotIn('thinking', seen[-1])
+
+            # 4) 多模态 content 列表中 input_text -> text，且与图片并存的空文本块被剔除（全空时不删成 []）
+            r_mm = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.key}'},
+                json={
+                    'model': 'sn-kimi-k3-1-pro',
+                    'messages': [
+                        {
+                            'role': 'user',
+                            'content': [
+                                {'type': 'text', 'text': ''},
+                                {'type': 'input_text', 'text': 'hello'},
+                                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+                            ],
+                        },
+                        {
+                            'role': 'assistant',
+                            'content': 'ok',
+                        },
+                        {
+                            'role': 'user',
+                            'content': [
+                                {'type': 'text', 'text': ''},
+                                {'type': 'text', 'text': ''},
+                            ],
+                        },
+                    ],
+                },
+            )
+            self.assertEqual(r_mm.status_code, 200, r_mm.text)
+            mm_msgs = seen[-1]['messages']
+            self.assertEqual(
+                mm_msgs[0]['content'],
+                [
+                    {'type': 'text', 'text': 'hello'},
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+                ],
+            )
+            self.assertEqual(mm_msgs[2]['content'], [{'type': 'text', 'text': ''}], '全空文本块至少保留一块，不删成空数组')
+
 
 if __name__ == '__main__':
     unittest.main()
