@@ -691,6 +691,36 @@ def _rsc_page_for(full_path: str) -> str | None:
     return f'/{stem}' if stem else '/'
 
 
+def _allow_header_methods(headers: object) -> set[str]:
+    if not isinstance(headers, dict):
+        return set()
+    for hk, hv in headers.items():
+        if str(hk).lower() == 'allow':
+            return {m.strip().upper() for m in str(hv or '').split(',') if m.strip()}
+    return set()
+
+
+def _has_explicit_api_route(request: Request) -> bool:
+    """判断当前路径是否命中了除 SPA 静态兜底（`/{full_path:path}`）以外的真实路由。"""
+    from starlette.routing import Match
+
+    app_obj = request.scope.get('app') or app
+    routes = getattr(getattr(app_obj, 'router', None), 'routes', None) or ()
+    for route in routes:
+        if getattr(route, 'path', None) == '/{full_path:path}':
+            continue
+        matches = getattr(route, 'matches', None)
+        if matches is None:
+            continue
+        try:
+            match, _ = matches(request.scope)
+        except Exception:  # noqa: BLE001
+            continue
+        if match != Match.NONE:
+            return True
+    return False
+
+
 @app.exception_handler(_StarletteHTTPException)
 async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JSONResponse:
     """`/v1`、`/v2` 下的 404/405 一律回 JSON。
@@ -705,6 +735,19 @@ async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JS
         # 这样无论是否托管了前端（SPA 兜底会把它判成 404），行为都一致。
         if status == 405 and request.method in ('GET', 'HEAD'):
             return JSONResponse({'error': {'message': f'未知的接口路径 {request.url.path}（该路径只接受 POST）',
+                                           'type': 'invalid_request_error', 'code': 'not_found'}},
+                                status_code=404)
+        # 未知的 POST /v1/*（如 /v1/embeddings、/v1/completions）在挂载 SPA 兜底路由
+        # GET /{full_path:path} 时会撞上 405（Allow 仅含 GET / HEAD）；只要该路径没有对应的
+        # 真实 API 路由（保留 PUT /v1/models 等真实 GET 接口回 405），统一按 404 not_found 返回。
+        if status == 405:
+            allow_methods = _allow_header_methods(headers)
+            if allow_methods and allow_methods <= {'GET', 'HEAD'} and not _has_explicit_api_route(request):
+                return JSONResponse({'error': {'message': f'未知的接口路径 {request.url.path}',
+                                               'type': 'invalid_request_error', 'code': 'not_found'}},
+                                    status_code=404)
+        if status == 404 and str(exc.detail) in ('', 'Not Found'):
+            return JSONResponse({'error': {'message': f'未知的接口路径 {request.url.path}',
                                            'type': 'invalid_request_error', 'code': 'not_found'}},
                                 status_code=404)
         code = 'method_not_allowed' if status == 405 else 'not_found'

@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.2.7（2026-12-09）
+
+### 模型级并发舱壁、客户端断连秒级止损与路由/风控加固
+- **去特征化默认出站 `User-Agent` 与收紧 `v2` 单号并发（`XHX_V2_MAX_IN_FLIGHT=1`）**：默认出站 `XHX_USER_AGENT` 调整为标准桌面 Chrome 浏览器 UA（仍支持环境变量覆盖），消除自定义 UA 特征；`XHX_V2_MAX_IN_FLIGHT` 默认值由 `2` 收紧为 `1`，降低单账号原生流并发撞 `[200109]` 的概率，超出部分自动平滑溢出走 `v1`。
+- **`llm/v1` 模型级并发舱壁排队与 `_GenStream` 未消费关闭防泄漏**：新增 `XHX_MODEL_CONCURRENCY`（逗号分隔的 `模型子串:最大在途并发数`，如 `kimi-k3:65`，默认空串不限制）与 `XHX_MODEL_QUEUE_TIMEOUT`（默认 `120s`），在 `_v1_call` 选号前按事件循环隔离的信号量排队限流（超时返回 `429 rate_limit_exceeded`，且绝不阻塞 `_v2_stream` 原生流）；为 `_GenStream` 增加幂等 `on_close` 清理钩子，确保 `_wrap_v2_sse`、`_office` 与 `_synth_stream` 即使在下游首次拉取 chunk 前直接 `aclose()` 也必定关闭底层响应、取消后台任务并释放账号 `_in_flight` 计数。
+- **客户端断连秒级止损（`< 1s` 轮询）与 `/v1/responses` 账号归属及 `499` 状态码修正**：补齐 `/v1/responses` 非流式、开流前错误及流式收尾 3 处 `request_logs.account` 归属记录；在 `/v1/responses` 与 `/v1/chat/completions` 等待上游响应头及流式等待下一 chunk 超过 `1.0s` 时按 `1.0s` 间隔检测 `request.is_disconnected()`，客户端断开后立即取消上游协程并释放连接、账号与舱壁槽位，未产出真实内容即断连的请求统一按 `499`（`client disconnected`）记账而不再误记为 `0 token` 假 `200`。
+- **修复未知 `POST /v1/*` 命中 SPA 兜底路由误报 `405`**：`_json_http_error` 在 `/v1/`、`/v2/` 路径触发 `405` 且 `Allow` 仅含 `GET`/`HEAD`、同时无对应真实 API 路由时（如 `POST /v1/embeddings`、`POST /v1/completions` 落到 `GET /{full_path:path}` 静态兜底），统一返回 `404 not_found` JSON，保留真实网关路径方法错误（如 `DELETE /v1/chat/completions`、`PUT /v1/models`）返回 `405 method_not_allowed`。
+
 ## v1.2.6（2026-12-09）
 
 ### 协议转换层与原生流长思考保活加固
