@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.2.8（2026-12-09）
+
+### 模型级并发舱壁零泄漏重构与合成流延迟选号归属修复
+- **自研零泄漏 `_ModelBulkhead` 槽位控制器（根治 Python 3.12 `wait_for(sem.acquire())` 同 tick 取消/超时漏槽位）**：彻底弃用标准库 `asyncio.Semaphore` + `asyncio.wait_for`，改用单线程事件循环下显式所有权移交的 `_ModelBulkhead`（空闲无排队时同步加计数零 `await` 断点；排队唤醒与外层 `task.cancel()` 同 tick 碰撞时由 `except BaseException` 守卫立即原子转交槽位给下一存活 waiter 或归还 `_active`），消除高并发 `499` 客户端断连与排队超时并发交织时的信号量永久归零死锁。
+- **调优 `XHX_MODEL_QUEUE_TIMEOUT` 默认值为 `35s`（低于 `XHX_SYNTH_COMMIT_AFTER=45s`）**：模型级并发舱壁排队超时现默认在 `v1` 合成流提前提交 `HTTP 200` 保活响应头之前触发，确保下游负载均衡与网关按真实 `HTTP 429 rate_limit_exceeded` 状态码换路重试或限流，不再落入流内错误帧。
+- **修复 `_synth_stream` 超过 `COMMIT_AFTER` 后延迟选号或换号重试的 `x-upstream-account` 回填**：将已构造的 `httpx.Response` 引用挂载至 `track`，当 `_v1_call` 在 `COMMIT_AFTER` 之后才结束排队选上账号或中途换号重试时，实时同步更新 `resp.headers['x-upstream-account']`，确保外层 `/v1/responses` 与 `/v1/chat/completions` 在流结束 `finally` 落库时 100% 记录真实账号归属。
+
 ## v1.2.7（2026-12-09）
 
 ### 模型级并发舱壁、客户端断连秒级止损与路由/风控加固

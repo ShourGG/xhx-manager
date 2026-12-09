@@ -33,7 +33,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.7'
+APP_VERSION = '1.2.8'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -82,8 +82,8 @@ XHX_MAX_IN_FLIGHT = max(0, _env_int('XHX_MAX_IN_FLIGHT', 0))
 XHX_V2_MAX_IN_FLIGHT = max(0, _env_int('XHX_V2_MAX_IN_FLIGHT', 1))
 # llm/v1 模型级在途并发舱壁上限（逗号分隔的「模型子串:最大在途并发数」，不区分大小写，如 kimi-k3:65；默认空串 = 不限制）。
 XHX_MODEL_CONCURRENCY = _env('XHX_MODEL_CONCURRENCY', '')
-# 等待模型级 v1 并发舱壁槽位的最大排队秒数（超时返回 429 rate_limit_exceeded）。
-XHX_MODEL_QUEUE_TIMEOUT = max(1, _env_int('XHX_MODEL_QUEUE_TIMEOUT', 120))
+# 等待模型级 v1 并发舱壁槽位的最大排队秒数（默认 35s < XHX_SYNTH_COMMIT_AFTER=45s，超时在合成流提交 200 头前直接回 429）。
+XHX_MODEL_QUEUE_TIMEOUT = max(1, _env_int('XHX_MODEL_QUEUE_TIMEOUT', 35))
 # 这些模型的 reasoning 会先吃掉预算：max_tokens 给小了正文就是空字符串。
 # 客户端显式传了小于该值的 max_tokens 时自动抬到该值（0 = 不干预）。
 XHX_MIN_MAX_TOKENS = max(0, _env_int('XHX_MIN_MAX_TOKENS', 128))
