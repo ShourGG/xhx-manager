@@ -28,6 +28,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, '').strip() or default)
+    except ValueError:
+        return default
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     """布尔开关。空值取默认；其余按 1/true/yes/on 判真（与既有 `== '1'` 写法兼容）。"""
     v = os.environ.get(name, '').strip().lower()
@@ -36,7 +43,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.9'
+APP_VERSION = '1.2.10'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -89,6 +96,10 @@ XHX_V2_MAX_IN_FLIGHT = max(0, _env_int('XHX_V2_MAX_IN_FLIGHT', 1))
 XHX_MODEL_CONCURRENCY = _env('XHX_MODEL_CONCURRENCY', '')
 # 等待模型级 v1 并发舱壁槽位的最大排队秒数（默认 35s < XHX_SYNTH_COMMIT_AFTER=45s，超时在合成流提交 200 头前直接回 429）。
 XHX_MODEL_QUEUE_TIMEOUT = max(1, _env_int('XHX_MODEL_QUEUE_TIMEOUT', 35))
+# 等待上游响应头 / 流式静默期间轮询「客户端是否已断连」的间隔（秒，默认 5.0，下限 0.1）。
+# 流式阶段 Starlette 自带的 listen_for_disconnect 会在断连时直接取消生成器，这里只是
+# 静默期兜底；调小可更快止损，但每条在途流每秒都要多付一次 receive 开销（v1.2.10 降耗）。
+XHX_DISCONNECT_POLL_INTERVAL = max(0.1, _env_float('XHX_DISCONNECT_POLL_INTERVAL', 5.0))
 # 这些模型的 reasoning 会先吃掉预算：max_tokens 给小了正文就是空字符串。
 # 客户端显式传了小于该值的 max_tokens 时自动抬到该值（0 = 不干预）。
 XHX_MIN_MAX_TOKENS = max(0, _env_int('XHX_MIN_MAX_TOKENS', 128))

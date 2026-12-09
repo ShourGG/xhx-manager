@@ -6,8 +6,9 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -317,28 +318,55 @@ MAX_PACKAGE_BODY_BYTES = 64 * 1024 * 1024
 PACKAGE_UPLOAD_PATHS: tuple[str, ...] = ()
 
 
-@app.middleware('http')
-async def limit_api_body(request: Request, call_next):
+def _first_header(scope, name: bytes) -> str | None:
+    """取请求头的第一个值（口径与 Starlette `Headers.get` 一致：原始键已是小写）。"""
+    for key, value in scope.get('headers') or []:
+        if key == name:
+            return value.decode('latin-1')
+    return None
+
+
+class ApiContentLengthLimitMiddleware:
     """给 `/api/*` 的请求体加上限（上传升级包那条路放宽，见上面的常量）。
 
     只看 `Content-Length`：本中间件拦的是「声明了超大长度」这条最容易发起、
     也最容易自动化的路径（无鉴权即可打 /api/login），不用读流就能立即拒绝。
     不带该头的分块请求在这里声明为 0、拦不住，由下面的
     `ApiBodyLimitMiddleware` 在**实际读取层**强制。
+
+    v1.2.10 从 `@app.middleware('http')`（BaseHTTPMiddleware）改写为纯 ASGI：
+    BaseHTTPMiddleware 会把下游的每次 `receive()` 都包成 `receive_or_disconnect`
+    （每次新建 anyio TaskGroup + 两个任务 + CancelScope），网关每轮询一次
+    `request.is_disconnected()` 就付一遍——线上 py-spy 实测吃掉主线程近一半 CPU。
+    行为不变：同样的路径判定、同样的 413 响应体。上限常量每请求现读，可被 patch。
     """
-    if request.url.path.startswith('/api/'):
-        try:
-            declared = int(request.headers.get('content-length') or 0)
-        except ValueError:
-            declared = 0
-        limit = (MAX_PACKAGE_BODY_BYTES
-                 if request.url.path in PACKAGE_UPLOAD_PATHS else MAX_API_BODY_BYTES)
-        if declared > limit:
-            return JSONResponse(
-                {'detail': f'请求体过大（上限 {limit // 1024 // 1024} MB）'},
-                status_code=413,
-            )
-    return await call_next(request)
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http':
+            await self.app(scope, receive, send)
+            return
+        path = scope.get('path') or ''
+        if path.startswith('/api/'):
+            try:
+                declared = int(_first_header(scope, b'content-length') or 0)
+            except ValueError:
+                declared = 0
+            limit = (MAX_PACKAGE_BODY_BYTES
+                     if path in PACKAGE_UPLOAD_PATHS else MAX_API_BODY_BYTES)
+            if declared > limit:
+                response = JSONResponse(
+                    {'detail': f'请求体过大（上限 {limit // 1024 // 1024} MB）'},
+                    status_code=413,
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(ApiContentLengthLimitMiddleware)
 
 
 class _ApiBodyTooLarge(Exception):
@@ -453,10 +481,10 @@ app.add_middleware(ApiBodyLimitMiddleware)
 # 压缩静态资源（web/out 下的 JS/CSS，首屏 2 MB 的大头）。
 #
 # 为什么**只压静态资源**而不是全局：
-#   · 本应用外层还有 `@app.middleware('http')`（cache_headers / 限流），那层会把
-#     下游响应包成**流式**转发，Starlette 的 GZipMiddleware 遇到流式响应会无条件
-#     压缩，`minimum_size` 直接失效 —— 实测 140 字节的 /api/status 也被压了，
-#     白白付 CPU 与几字节头开销。
+#   · 历史上外层曾有 `@app.middleware('http')`（cache_headers / 限流，v1.2.10 已改为纯
+#     ASGI），那层会把下游响应包成**流式**转发，Starlette 的 GZipMiddleware 遇到流式
+#     响应会无条件压缩，`minimum_size` 直接失效 —— 实测 140 字节的 /api/status 也被压了，
+#     白白付 CPU 与几字节头开销。外层改写后仍保留白名单：更明确，也不依赖链路形态。
 #   · 全局压缩还会碰到 `/v1` 的流式对话；虽然 Starlette 会跳过 text/event-stream，
 #     但静态路径白名单更明确，不依赖它对 content-type 的判定。
 _STATIC_COMPRESS_SUFFIXES = ('.js', '.css', '.svg', '.json', '.map', '.txt', '.woff2')
@@ -516,9 +544,78 @@ app.include_router(anthropic.router)
 app.include_router(responses.router)
 
 
-@app.middleware('http')
-async def cache_headers(request: Request, call_next):
-    """按内容性质设置缓存策略与安全响应头。
+# 安全响应头（CSP）：与改写前逐字一致，单测据此钉住。
+_SECURITY_CSP = (
+    "default-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+# 只在下游没写时补上（setdefault 语义）：个别路由可以自行覆盖。
+_DEFAULT_SECURITY_HEADERS = (
+    ('X-Content-Type-Options', 'nosniff'),
+    ('X-Frame-Options', 'DENY'),
+    ('Referrer-Policy', 'no-referrer'),
+    ('Permissions-Policy', 'geolocation=(), microphone=(), camera=()'),
+    ('Content-Security-Policy', _SECURITY_CSP),
+)
+
+
+def _cache_policy(path: str) -> tuple[str, bool]:
+    """按路径给出 (Cache-Control 值, 是否同时写 `Pragma: no-cache`)。"""
+    if path.startswith('/_next/static/'):
+        # 文件名含内容哈希，内容变了文件名就变，可长期强缓存
+        return 'public, max-age=31536000, immutable', False
+    if path.startswith(('/api/', '/v1/', '/v2/', '/healthz')):
+        return 'no-store, no-cache, must-revalidate', True
+    if path.startswith('/favicon/') or path.endswith(('.png', '.ico', '.svg', '.woff2', '.webmanifest')):
+        # 图标 / 字体等静态资源，内容基本不变，缓存一天
+        return 'public, max-age=86400', False
+    return 'no-cache', False
+
+
+def _renewed_session_cookies(scope) -> list[bytes]:
+    """`current_user` 判定「该续了」时，生成重签后的 `Set-Cookie` 头值（可能为空）。
+
+    为什么放中间件而不是 current_user 里：那个函数是 FastAPI 依赖，只负责
+    **解析身份**，在它里面写响应会耦合出不必要的层，而且它被大量接口调用、
+    有的还是只读的。中间件是唯一能看到「响应 + 请求状态」的地方。
+    """
+    state = scope.get('state')
+    if not isinstance(state, dict) or not state.get('session_renew'):
+        return []
+    try:
+        request = Request(scope)
+        token = request.cookies.get(config.COOKIE_NAME) or ''
+        cfg = security.load_users()
+        obj = security._unsign(token, cfg['secret']) or {}
+        username = str(obj.get('username') or '')
+        if not username:
+            return []
+        # orig 原样延续 —— 续期只推后**空闲截止**，不延长**总寿命**。
+        # role 传空：鉴权一律以用户表为准（载荷里的 role 仅作展示参考）。
+        fresh = security.issue_token(username, '', orig=int(obj.get('orig') or 0) or None)
+        # 借 Starlette 的 set_cookie 生成头值，保证格式与改写前逐字一致。
+        holder = Response()
+        holder.set_cookie(
+            config.COOKIE_NAME, fresh,
+            max_age=config.SESSION_DAYS * 86400, httponly=True,
+            samesite='lax', secure=security.cookie_secure(request), path='/',
+        )
+        return [v for k, v in holder.raw_headers if k == b'set-cookie']
+    except Exception as exc:  # noqa: BLE001
+        # 续期失败不能让请求失败 —— 用户这次照常，只是下次要重登
+        logger.warning('会话续期失败（不影响本次请求）: %s', exc)
+        return []
+
+
+class SecurityHeadersMiddleware:
+    """按内容性质设置缓存策略与安全响应头（原 `cache_headers`）。
 
     - /_next/static/**：文件名含内容哈希，可长期强缓存（immutable）
     - /api/**、/v1/**：动态数据，禁止任何缓存（含浏览器与中间代理）
@@ -530,63 +627,41 @@ async def cache_headers(request: Request, call_next):
     - Referrer-Policy: 跨站请求不带完整 URL（避免泄露路径）
     - CSP: 只允许同源资源与内联样式（前端使用内联样式属性）；
       限制外联目标，降低 XSS 得手后的影响面
+
+    v1.2.10 从 `@app.middleware('http')`（BaseHTTPMiddleware）改写为纯 ASGI：
+    行为逐项不变（会话续期 Set-Cookie → Cache-Control 覆盖写 → 安全头 setdefault），
+    但不再把下游 `receive()` 包成每次新建 anyio TaskGroup 的 `receive_or_disconnect`，
+    也不再把每个响应转成内存流二次转发。
     """
-    response = await call_next(request)
 
-    # 会话滑动续期：current_user 判定「该续了」时在这里重签 cookie。
-    #
-    # 为什么放中间件而不是 current_user 里：那个函数是 FastAPI 依赖，只负责
-    # **解析身份**，在它里面写响应会耦合出不必要的层，而且它被大量接口调用、
-    # 有的还是只读的。中间件是唯一能看到「响应对象 + 请求状态」的地方。
-    if getattr(request.state, 'session_renew', False):
-        try:
-            token = request.cookies.get(config.COOKIE_NAME) or ''
-            cfg = security.load_users()
-            obj = security._unsign(token, cfg['secret']) or {}
-            username = str(obj.get('username') or '')
-            if username:
-                # orig 原样延续 —— 续期只推后**空闲截止**，不延长**总寿命**。
-                # role 传空：鉴权一律以用户表为准（载荷里的 role 仅作展示参考）。
-                fresh = security.issue_token(username, '', orig=int(obj.get('orig') or 0) or None)
-                response.set_cookie(
-                    config.COOKIE_NAME, fresh,
-                    max_age=config.SESSION_DAYS * 86400, httponly=True,
-                    samesite='lax', secure=security.cookie_secure(request), path='/',
-                )
-        except Exception as exc:  # noqa: BLE001
-            # 续期失败不能让请求失败 —— 用户这次照常，只是下次要重登
-            logger.warning('会话续期失败（不影响本次请求）: %s', exc)
+    def __init__(self, app) -> None:
+        self.app = app
 
-    path = request.url.path
-    if path.startswith('/_next/static/'):
-        # 文件名含内容哈希，内容变了文件名就变，可长期强缓存
-        response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
-    elif path.startswith(('/api/', '/v1/', '/v2/', '/healthz')):
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        response.headers['Pragma'] = 'no-cache'
-    elif path.startswith('/favicon/') or path.endswith(('.png', '.ico', '.svg', '.woff2', '.webmanifest')):
-        # 图标 / 字体等静态资源，内容基本不变，缓存一天
-        response.headers['Cache-Control'] = 'public, max-age=86400'
-    else:
-        response.headers['Cache-Control'] = 'no-cache'
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http':
+            await self.app(scope, receive, send)
+            return
+        path = scope.get('path') or ''
 
-    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    response.headers.setdefault('X-Frame-Options', 'DENY')
-    response.headers.setdefault('Referrer-Policy', 'no-referrer')
-    response.headers.setdefault('Permissions-Policy', 'geolocation=(), microphone=(), camera=()')
-    response.headers.setdefault(
-        'Content-Security-Policy',
-        "default-src 'self'; "
-        "img-src 'self' data: blob:; "
-        "font-src 'self' data:; "
-        "style-src 'self' 'unsafe-inline'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "connect-src 'self'; "
-        "frame-ancestors 'none'; "
-        "base-uri 'self'; "
-        "form-action 'self'",
-    )
-    return response
+        async def send_with_headers(message):
+            if message.get('type') == 'http.response.start':
+                message = dict(message)
+                # MutableHeaders(scope=...) 会复制一份列表写回 message，不改下游的原始列表
+                headers = MutableHeaders(scope=message)
+                for cookie in _renewed_session_cookies(scope):
+                    headers.raw.append((b'set-cookie', cookie))
+                cache_control, pragma = _cache_policy(path)
+                headers['Cache-Control'] = cache_control
+                if pragma:
+                    headers['Pragma'] = 'no-cache'
+                for name, value in _DEFAULT_SECURITY_HEADERS:
+                    headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 @app.get('/api/sysinfo')
