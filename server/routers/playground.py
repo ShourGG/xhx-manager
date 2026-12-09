@@ -97,12 +97,24 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         )
         raise HTTPException(status_code=502, detail=f'上游不可用：{exc}') from exc
 
+    upstream_closed = False
+
+    async def _close_upstream() -> None:
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        with config.shield_cancel():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
+
     if not body.stream:
         try:
             raw = await resp.aread()
         finally:
-            await resp.aclose()
-            await client.aclose()
+            await _close_upstream()
         # 非流式同样要记账（否则测试台的这部分开销查不到）
         usage: dict = {}
         try:
@@ -149,8 +161,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
         finally:
-            await resp.aclose()
-            await client.aclose()
+            await _close_upstream()
             gateway._record(
                 None, ip, model_sent, '', resp.status_code,
                 int(usage.get('prompt_tokens') or 0),
@@ -161,8 +172,15 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 first_token=first_token_ms,
             )
 
-    return StreamingResponse(gen(), status_code=resp.status_code,
-                             media_type=resp.headers.get('content-type', 'text/event-stream'))
+    try:
+        return gateway.GuardedStreamingResponse(
+            gen(), status_code=resp.status_code,
+            media_type=resp.headers.get('content-type', 'text/event-stream'),
+            on_abort=_close_upstream,
+        )
+    except BaseException:
+        await _close_upstream()
+        raise
 
 
 @router.get('/models')

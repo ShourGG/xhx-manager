@@ -1153,13 +1153,30 @@ async def messages(request: Request):
                         account_expected=gateway._account_expected_after_error(exc))
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
-    status_code = resp.status_code
+    upstream_closed = False
 
-    # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
-    raw_stream = tap_svc.RawStream()
-    # 回给客户端的那条流（Anthropic 事件）。与 `raw_stream` 分开：那份是上游的
-    # OpenAI 形态，这份才是客户端手里拿到的报文 —— 抓包页的「客户端视角」用它。
-    client_stream = tap_svc.RawStream()
+    async def _close_upstream() -> None:
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        with config.shield_cancel():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
+
+    try:
+        status_code = resp.status_code
+
+        # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
+        raw_stream = tap_svc.RawStream()
+        # 回给客户端的那条流（Anthropic 事件）。与 `raw_stream` 分开：那份是上游的
+        # OpenAI 形态，这份才是客户端手里拿到的报文 —— 抓包页的「客户端视角」用它。
+        client_stream = tap_svc.RawStream()
+    except BaseException:
+        await _close_upstream()
+        raise
 
     async def gen():
         usage: dict = {}
@@ -1313,8 +1330,7 @@ async def messages(request: Request):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
         finally:
-            await resp.aclose()
-            await client.aclose()
+            await _close_upstream()
             latency = int((time.time() - started) * 1000)
             gateway._record(
                 key, ip, model, mapped or '', status_code,
@@ -1332,7 +1348,14 @@ async def messages(request: Request):
                 trace_id=trace_id, client_response=client_stream.text() or None,
             )
 
-    return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
+    try:
+        return gateway.GuardedStreamingResponse(
+            gen(), status_code=200, media_type='text/event-stream',
+            on_abort=_close_upstream,
+        )
+    except BaseException:
+        await _close_upstream()
+        raise
 
 
 @router.post('/v1/messages/count_tokens')

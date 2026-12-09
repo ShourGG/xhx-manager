@@ -424,12 +424,30 @@ async def model_catalog(token: str) -> list[dict]:
 
 # ── 对话 ─────────────────────────────────────────────────────────────
 
+_LAST_POOL_HEAL_AT = 0.0
+_POOL_HEAL_INTERVAL = 30.0
+
+
+async def _maybe_heal_pool(client, *, force: bool = False) -> None:  # noqa: ANN001
+    global _LAST_POOL_HEAL_AT
+    now_mono = time.monotonic()
+    if not force and (now_mono - _LAST_POOL_HEAL_AT) < _POOL_HEAL_INTERVAL:
+        return
+    _LAST_POOL_HEAL_AT = now_mono
+    await config.reap_orphan_pool_connections(client)
+
+
+def _pool_timeout() -> float:
+    raw = getattr(config, 'XHX_POOL_TIMEOUT', 15.0)
+    return max(0.01, float(15.0 if raw is None else raw))
+
+
 def _chat_timeout() -> httpx.Timeout:
-    return httpx.Timeout(config.XHX_CHAT_TIMEOUT, connect=15)
+    return httpx.Timeout(config.XHX_CHAT_TIMEOUT, connect=15.0, write=120.0, pool=_pool_timeout())
 
 
 def _v2_timeout() -> httpx.Timeout:
-    return httpx.Timeout(config.XHX_V2_READ_TIMEOUT, connect=10.0, write=120.0, pool=15.0)
+    return httpx.Timeout(config.XHX_V2_READ_TIMEOUT, connect=10.0, write=120.0, pool=_pool_timeout())
 
 
 async def chat_v1(token: str, payload: dict) -> tuple[int, Any]:
@@ -438,7 +456,12 @@ async def chat_v1(token: str, payload: dict) -> tuple[int, Any]:
     body['stream'] = False
     body.pop('stream_options', None)
     async with config.http_client(_chat_timeout(), lane='xhx-chat') as client:
-        resp = await client.post(url(PATH_CHAT_V1), headers=headers(token), json=body)
+        await _maybe_heal_pool(client)
+        try:
+            resp = await client.post(url(PATH_CHAT_V1), headers=headers(token), json=body)
+        except httpx.PoolTimeout:
+            await _maybe_heal_pool(client, force=True)
+            raise
     return resp.status_code, _json(resp)
 
 
@@ -447,9 +470,14 @@ async def chat_v2_open(token: str, payload: dict) -> httpx.Response:
     body = dict(payload)
     body['stream'] = True
     client = config.http_client(_v2_timeout(), lane='xhx-chat')
+    await _maybe_heal_pool(client)
     req = client.build_request('POST', url(PATH_CHAT_V2),
                                headers=headers(token, accept='text/event-stream'), json=body)
-    return await client.send(req, stream=True)
+    try:
+        return await client.send(req, stream=True)
+    except httpx.PoolTimeout:
+        await _maybe_heal_pool(client, force=True)
+        raise
 
 
 def _text_of(content: Any) -> str:
@@ -479,10 +507,15 @@ def office_body(payload: dict) -> dict:
 async def office_open(token: str, payload: dict) -> httpx.Response:
     """打开 office/v3 原生流（自带 {data:{choices,usage},status} 信封）。调用方负责 aclose。"""
     client = config.http_client(_chat_timeout(), lane='xhx-chat')
+    await _maybe_heal_pool(client)
     req = client.build_request('POST', url(PATH_OFFICE),
                                headers=headers(token, accept='text/event-stream'),
                                json=office_body(payload))
-    return await client.send(req, stream=True)
+    try:
+        return await client.send(req, stream=True)
+    except httpx.PoolTimeout:
+        await _maybe_heal_pool(client, force=True)
+        raise
 
 
 def now() -> int:

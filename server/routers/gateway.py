@@ -944,6 +944,22 @@ class ClientDisconnectedError(Exception):
     """客户端在等待上游响应头返回前已主动断开连接。"""
 
 
+class GuardedStreamingResponse(StreamingResponse):
+    """确保流式生成器尚未被 Starlette 首次迭代即断连或中止时，仍能安全释放底层上游响应。"""
+
+    def __init__(self, content, *args, on_abort=None, **kwargs) -> None:  # noqa: ANN001
+        super().__init__(content, *args, **kwargs)
+        self._on_abort = on_abort
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._on_abort is not None:
+                with config.shield_cancel():
+                    await self._on_abort()
+
+
 async def is_client_disconnected(request: object) -> bool:
     fn = getattr(request, 'is_disconnected', None)
     if fn is None:
@@ -955,15 +971,22 @@ async def await_with_disconnect(coro, request: object,
                                 *, interval: float | None = None):
     """等待上游协程完成；仅当等待超过 interval（默认 1.0s）后每 interval 检查一次客户端断连。"""
     poll = DISCONNECT_POLL_INTERVAL if interval is None else max(0.01, float(interval))
-    task = asyncio.create_task(coro)
+    task = config.spawn_detached_task(coro)
+    handed_off = False
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=poll)
             if done:
-                return task.result()
+                res = task.result()
+                handed_off = True
+                return res
             if await is_client_disconnected(request):
-                if not task.done():
-                    task.cancel()
+                raise ClientDisconnectedError('client disconnected')
+    except BaseException:
+        if not handed_off:
+            if not task.done():
+                task.cancel()
+            with config.shield_cancel():
                 try:
                     late_resp = await task
                 except (BaseException, asyncio.CancelledError):
@@ -971,16 +994,8 @@ async def await_with_disconnect(coro, request: object,
                 if late_resp is not None and hasattr(late_resp, 'aclose'):
                     try:
                         await late_resp.aclose()
-                    except Exception:  # noqa: BLE001
+                    except BaseException:  # noqa: BLE001
                         pass
-                raise ClientDisconnectedError('client disconnected')
-    except BaseException:
-        if not task.done():
-            task.cancel()
-            try:
-                await task
-            except (BaseException, asyncio.CancelledError):
-                pass
         raise
 
 
@@ -993,31 +1008,39 @@ class DisconnectAwareByteReader:
         self._request = request
         self._poll = DISCONNECT_POLL_INTERVAL if interval is None else max(0.01, float(interval))
         self._next_task: asyncio.Task | None = None
+        self._closed = False
         self.client_disconnected = False
 
     def __aiter__(self):
         return self
 
     async def aclose(self) -> None:
-        if self._next_task is not None:
-            if not self._next_task.done():
-                self._next_task.cancel()
-            try:
-                await self._next_task
-            except (BaseException, asyncio.CancelledError):
-                pass
-            self._next_task = None
+        next_task = self._next_task
+        self._next_task = None
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+        if self._closed and next_task is None:
+            return
+        self._closed = True
         aclose_fn = getattr(self._aiter, 'aclose', None)
-        if aclose_fn is not None:
-            try:
-                await aclose_fn()
-            except RuntimeError:
-                pass
+        with config.shield_cancel():
+            if next_task is not None:
+                try:
+                    await next_task
+                except (BaseException, asyncio.CancelledError):
+                    pass
+            if aclose_fn is not None:
+                try:
+                    await aclose_fn()
+                except RuntimeError:
+                    pass
 
     async def __anext__(self) -> bytes:
+        if self._closed:
+            raise StopAsyncIteration
         while True:
             if self._next_task is None:
-                self._next_task = asyncio.create_task(self._aiter.__anext__())
+                self._next_task = config.spawn_detached_task(self._aiter.__anext__())
             done, _ = await asyncio.wait({self._next_task}, timeout=self._poll)
             if not done:
                 if await is_client_disconnected(self._request):
@@ -1628,38 +1651,56 @@ async def _chat(request: Request, upstream_path: str):
                 account_expected=_account_expected_after_error(exc))
         return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
-    status_code = resp.status_code
-    content_type = resp.headers.get('content-type', 'text/event-stream')
+    upstream_closed = False
 
-    # 上游的 4xx/5xx 不是 SSE（正文是一小段 JSON），原先按流原样透传：客户端
-    # 拿不到 Retry-After，11102 也只能以 503 出现。这里读完整段错误体后按 JSON
-    # 返回，状态码与文案保持上游原样（唯一的例外是 11102 → 404）。
-    if status_code >= 400:
-        raw = await resp.aread()
-        await resp.aclose()
-        await client.aclose()
-        text = raw.decode('utf-8', errors='replace')
-        try:
-            payload: object = json.loads(text)
-        except Exception:  # noqa: BLE001
-            payload = None
-        latency = int((time.time() - started) * 1000)
-        missing = _model_missing_body(payload, text) if status_code >= 500 else None
-        rec_status = 404 if missing is not None else status_code
-        _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
-                latency, ua, text[:500], True, effort=effort, account=upstream_account(resp))
-        if missing is not None:
-            return JSONResponse(missing, status_code=404)
-        headers = _retry_after_header(
-            _retry_after_seconds(text) if status_code == 429 else None)
-        if payload is not None:
-            return JSONResponse(payload, status_code=status_code, headers=headers)
-        return JSONResponse({'error': {'message': text[:1000], 'type': 'api_error'}},
-                            status_code=status_code, headers=headers)
+    async def _close_upstream() -> None:
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        with config.shield_cancel():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
 
-    # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
-    # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
-    raw_stream = tap_svc.RawStream()
+    try:
+        status_code = resp.status_code
+        content_type = resp.headers.get('content-type', 'text/event-stream')
+
+        # 上游的 4xx/5xx 不是 SSE（正文是一小段 JSON），原先按流原样透传：客户端
+        # 拿不到 Retry-After，11102 也只能以 503 出现。这里读完整段错误体后按 JSON
+        # 返回，状态码与文案保持上游原样（唯一的例外是 11102 → 404）。
+        if status_code >= 400:
+            try:
+                raw = await resp.aread()
+            finally:
+                await _close_upstream()
+            text = raw.decode('utf-8', errors='replace')
+            try:
+                payload: object = json.loads(text)
+            except Exception:  # noqa: BLE001
+                payload = None
+            latency = int((time.time() - started) * 1000)
+            missing = _model_missing_body(payload, text) if status_code >= 500 else None
+            rec_status = 404 if missing is not None else status_code
+            _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
+                    latency, ua, text[:500], True, effort=effort, account=upstream_account(resp))
+            if missing is not None:
+                return JSONResponse(missing, status_code=404)
+            headers = _retry_after_header(
+                _retry_after_seconds(text) if status_code == 429 else None)
+            if payload is not None:
+                return JSONResponse(payload, status_code=status_code, headers=headers)
+            return JSONResponse({'error': {'message': text[:1000], 'type': 'api_error'}},
+                                status_code=status_code, headers=headers)
+
+        # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
+        # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
+        raw_stream = tap_svc.RawStream()
+    except BaseException:
+        await _close_upstream()
+        raise
 
     async def generator():
         usage: dict = {}
@@ -1742,9 +1783,11 @@ async def _chat(request: Request, upstream_path: str):
                 error_text = 'client disconnected'
             raise
         finally:
-            await reader.aclose()
-            await resp.aclose()
-            await client.aclose()
+            with config.shield_cancel():
+                try:
+                    await reader.aclose()
+                finally:
+                    await _close_upstream()
             latency = int((time.time() - started) * 1000)
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
@@ -1773,7 +1816,14 @@ async def _chat(request: Request, upstream_path: str):
                 upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
             )
 
-    return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
+    try:
+        return GuardedStreamingResponse(
+            generator(), status_code=status_code, media_type=content_type,
+            on_abort=_close_upstream,
+        )
+    except BaseException:
+        await _close_upstream()
+        raise
 
 
 @router.post('/v1/chat/completions')

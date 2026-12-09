@@ -46,14 +46,14 @@ function useVersionStatus() {
 
 /**
  * 页面右上角全局版本胶囊：
- *  · 无更新时保持静默中性态，仅显示当前版本号（如 v1.2.8）；
+ *  · 无更新时保持静默中性态，仅显示当前版本号（如 v1.2.9）；
  *  · GitHub 有新版本标签或 main 分支有新合并提交时，高亮提示并可点开查看详情与升级命令。
  */
 export function VersionBadge({className}: {className?: string}) {
   const t = useT();
   const {info, checking, refresh} = useVersionStatus();
 
-  const curVer = info?.current_version ? `v${info.current_version.replace(/^v/i, '')}` : 'v1.2.8';
+  const curVer = info?.current_version ? `v${info.current_version.replace(/^v/i, '')}` : 'v1.2.9';
   const hasUpdate = Boolean(info?.has_update);
   const isVersionBump = info?.update_kind === 'version';
   const targetVer = info?.latest_version ? `v${info.latest_version.replace(/^v/i, '')}` : '';
@@ -121,7 +121,7 @@ function VersionDetailsContent({
   expanded?: boolean;
 }) {
   const t = useT();
-  const curVer = info?.current_version ? `v${info.current_version.replace(/^v/i, '')}` : 'v1.2.8';
+  const curVer = info?.current_version ? `v${info.current_version.replace(/^v/i, '')}` : 'v1.2.9';
   const latestVer = info?.latest_version ? `v${info.latest_version.replace(/^v/i, '')}` : curVer;
   const hasUpdate = Boolean(info?.has_update);
   const repoUrl = info?.repo_url || 'https://github.com/ShourGG/xhx-manager';
