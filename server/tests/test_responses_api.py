@@ -1417,10 +1417,6 @@ class OrphanToolOutputTest(unittest.TestCase):
         self.assertEqual(tool_msg['tool_call_id'], 'c9')
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ReasoningDeltaContractTest(unittest.TestCase):
     """思考增量的字段完整性（issue #348）。
 
@@ -1482,3 +1478,181 @@ class ReasoningDeltaContractTest(unittest.TestCase):
                 and (e.get('item') or {}).get('type') == 'reasoning']
         self.assertTrue(done)
         self.assertEqual(done[0]['item']['summary'][0]['text'], '思考内容')
+
+
+class ResponsesKeepalivePassthroughTest(unittest.TestCase):
+    """`/v1/responses` 流式转换层保活帧透传回归测试。
+
+    上游 `v1` 合成流在长思考等待期间每隔固定间隔下发 `delta: {}` 空数据帧，
+    其他上游或 `v2` 原生流静默期可能下发 `: keepalive\\n\\n` 注释帧。
+    Responses 转换层必须将其统一向下游透传为 `: keep-alive\\n\\n`，既防止下游
+    反代/网关流间隔超时断开，又不得污染抓包客户端流或破坏影子解析器事件序列。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_db = config.DB_PATH
+        self._orig_users = config.USERS_FILE
+        config.DB_PATH = Path(self._tmp.name) / 'rk.db'
+        config.USERS_FILE = Path(self._tmp.name) / 'users.json'
+        db._conn = None
+        db.connect()
+        security.save_users({
+            'secret': 'S',
+            'users': [{'username': 'admin', 'role': 'admin', 'pwd_hash': security.make_hash('p')}],
+            'api_keys': [],
+        })
+        from server.main import app
+        self.client = TestClient(app)
+        self.token = keysvc.create_key('t')['key']
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+        config.USERS_FILE = self._orig_users
+        try:
+            self._tmp.cleanup()
+        except PermissionError:
+            pass
+
+    def test_empty_delta_predicate(self) -> None:
+        self.assertTrue(R._is_empty_delta_heartbeat({
+            'id': 'c1',
+            'choices': [{'index': 0, 'delta': {}, 'finish_reason': None}],
+        }))
+        self.assertFalse(R._is_empty_delta_heartbeat({
+            'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}],
+        }))
+        self.assertFalse(R._is_empty_delta_heartbeat({
+            'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+        }))
+        self.assertFalse(R._is_empty_delta_heartbeat({
+            'choices': [{'index': 0, 'delta': {}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        }))
+
+    def test_empty_delta_and_sse_comment_emit_keepalive_without_polluting_tap_or_events(self) -> None:
+        upstream_chunks = [
+            # 1) 首帧 role=assistant（产出 response.created）
+            f'data: {json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})}\n\n'.encode(),
+            # 2) 多帧空 delta: {} 心跳帧
+            f'data: {json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": None}]})}\n\n'.encode(),
+            f'data: {json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": None}]})}\n\n'.encode(),
+            # 3) 上游 SSE 注释保活帧
+            b': keepalive\n\n',
+            # 4) 正文帧与收尾帧
+            *sse(
+                delta(content='Hello'),
+                delta(content=' keepalive!'),
+                delta(finish='stop', usage={'prompt_tokens': 10, 'completion_tokens': 4}),
+            ),
+            b'data: [DONE]\n\n',
+        ]
+
+        class _Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream'}
+
+            async def aiter_bytes(self):
+                for c in upstream_chunks:
+                    yield c
+
+            async def aclose(self):
+                return None
+
+        class _Client:
+            def build_request(self, *a, **kw):
+                return object()
+
+            async def send(self, req, stream=True):
+                return _Resp()
+
+            async def aclose(self):
+                return None
+
+        captured_calls: list[dict] = []
+        orig_capture = R.tap_svc.capture
+
+        def spy_capture(**kwargs):
+            captured_calls.append(kwargs)
+            return orig_capture(**kwargs)
+
+        R.tap_svc.save_settings({'enabled': True})
+        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()), \
+                mock.patch.object(R.tap_svc, 'capture', side_effect=spy_capture):
+            r = self.client.post(
+                '/v1/responses',
+                headers={'Authorization': f'Bearer {self.token}'},
+                json={'model': 'glm-5.2', 'input': 'hi', 'stream': True},
+            )
+
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertGreaterEqual(
+            r.content.count(b': keep-alive\n\n'), 3,
+            f'2 帧空 delta + 1 帧 : keepalive 应至少透传 3 个保活帧：{r.content!r}',
+        )
+        text, tools, terminal = parse_events([r.content])
+        self.assertEqual(text, 'Hello keepalive!')
+        self.assertEqual(tools, [])
+        self.assertEqual(terminal['type'], 'response.completed')
+        self.assertEqual(terminal['response']['status'], 'completed')
+        self.assertEqual(terminal['response']['usage']['total_tokens'], 14)
+
+        self.assertEqual(len(captured_calls), 1)
+        client_resp = captured_calls[0].get('client_response') or ''
+        self.assertIn('response.output_text.delta', client_resp)
+        self.assertIn('response.completed', client_resp)
+        self.assertNotIn(': keep-alive', client_resp,
+                         '保活注释帧不应写入转换后的客户端抓包流')
+
+    def test_interval_keepalive_when_non_empty_deltas_produce_no_events(self) -> None:
+        import asyncio
+
+        class _Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream'}
+
+            async def aiter_bytes(self):
+                yield f'data: {json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})}\n\n'.encode()
+                await asyncio.sleep(0.03)
+                # 非空 delta（role 重复帧），translator.feed 返回 []，但距上次下发已超 KEEPALIVE_MIN_INTERVAL
+                yield f'data: {json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})}\n\n'.encode()
+                for c in sse(
+                    delta(content='ok'),
+                    delta(finish='stop', usage={'prompt_tokens': 2, 'completion_tokens': 1}),
+                ):
+                    yield c
+                yield b'data: [DONE]\n\n'
+
+            async def aclose(self):
+                return None
+
+        class _Client:
+            def build_request(self, *a, **kw):
+                return object()
+
+            async def send(self, req, stream=True):
+                return _Resp()
+
+            async def aclose(self):
+                return None
+
+        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()), \
+                mock.patch.object(R, 'KEEPALIVE_MIN_INTERVAL', 0.01):
+            r = self.client.post(
+                '/v1/responses',
+                headers={'Authorization': f'Bearer {self.token}'},
+                json={'model': 'glm-5.2', 'input': 'hi', 'stream': True},
+            )
+
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b': keep-alive\n\n', r.content)
+        text, _tools, terminal = parse_events([r.content])
+        self.assertEqual(text, 'ok')
+        self.assertEqual(terminal['type'], 'response.completed')
+
+
+if __name__ == '__main__':
+    unittest.main()

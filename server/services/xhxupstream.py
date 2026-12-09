@@ -504,11 +504,36 @@ def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
                  *, on_clean_finish=None) -> httpx.Response:
     async def gen(resp=resp, account_id=account_id):
         clean = False
+        aiter = resp.aiter_raw()
+        next_task: asyncio.Task | None = None
+        at_line_start = True
         try:
-            async for chunk in resp.aiter_raw():
-                yield chunk
+            while True:
+                if next_task is None:
+                    next_task = asyncio.create_task(aiter.__anext__())
+                done, _ = await asyncio.wait({next_task}, timeout=HEARTBEAT_EVERY)
+                if not done:
+                    if at_line_start:
+                        yield b': keep-alive\n\n'
+                    continue
+                t = next_task
+                next_task = None
+                try:
+                    chunk = t.result()
+                except StopAsyncIteration:
+                    break
+                if chunk:
+                    at_line_start = chunk.endswith(b'\n')
+                    yield chunk
             clean = True
         finally:
+            if next_task is not None:
+                if not next_task.done():
+                    next_task.cancel()
+                try:
+                    await next_task
+                except (BaseException, asyncio.CancelledError):
+                    pass
             await resp.aclose()
             xhxaccounts.release(account_id)
             if clean and on_clean_finish is not None:

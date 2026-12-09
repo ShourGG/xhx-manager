@@ -748,5 +748,143 @@ class ToolResultImageTest(unittest.TestCase):
         self.assertTrue(url.startswith('data:image/png;base64,'))
 
 
+class MessagesKeepalivePassthroughTest(unittest.TestCase):
+    """`/v1/messages` 流式转换层保活帧透传回归测试。"""
+
+    def setUp(self) -> None:
+        import tempfile
+        from unittest import mock as _mock  # noqa: F401
+
+        from fastapi.testclient import TestClient
+
+        from server import config, db, keysvc
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self._dir = Path(self._tmp.name)
+        self._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR)
+        config.DB_PATH = self._dir / 'mk.db'
+        config.USERS_FILE = self._dir / 'users.json'
+        config.STATIC_DIR = self._dir / 'no-static'
+        config.USERS_FILE.write_text(json.dumps({
+            'secret': 'S' * 64,
+            'users': [{'username': 'admin', 'role': 'admin', 'pwd_hash': 'x'}],
+            'api_keys': [],
+        }), encoding='utf-8')
+        db._conn = None
+        db.connect()
+        from server.main import app
+        self.key = keysvc.create_key(name='messages-keepalive-test')['key']
+        self.c = TestClient(app)
+
+    def tearDown(self) -> None:
+        from server import config, db
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH, config.USERS_FILE, config.STATIC_DIR = self._orig
+        try:
+            self._tmp.cleanup()
+        except PermissionError:
+            pass
+
+    def test_empty_delta_and_comment_emit_keepalive_with_intact_anthropic_events(self) -> None:
+        from unittest import mock
+
+        from server import config
+        from server.routers import anthropic as A
+
+        def _frame(obj: dict) -> bytes:
+            return f'data: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode()
+
+        upstream_chunks = [
+            _frame({'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]}),
+            _frame({'choices': [{'index': 0, 'delta': {}, 'finish_reason': None}]}),
+            b': keepalive\n\n',
+            _frame({'choices': [{'index': 0, 'delta': {}, 'finish_reason': None}]}),
+            _frame({'choices': [{'index': 0, 'delta': {'content': 'Anthropic '}, 'finish_reason': None}]}),
+            _frame({'choices': [{'index': 0, 'delta': {'content': 'OK'}, 'finish_reason': None}]}),
+            _frame({
+                'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 8, 'completion_tokens': 3},
+            }),
+            b'data: [DONE]\n\n',
+        ]
+
+        class _Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream'}
+
+            async def aiter_bytes(self):
+                for c in upstream_chunks:
+                    yield c
+
+            async def aclose(self):
+                return None
+
+        class _Client:
+            def build_request(self, *a, **kw):
+                return object()
+
+            async def send(self, req, **kw):
+                return _Resp()
+
+            async def aclose(self):
+                return None
+
+        captured: list[dict] = []
+        orig_capture = A.tap_svc.capture
+
+        def spy_capture(**kwargs):
+            captured.append(kwargs)
+            return orig_capture(**kwargs)
+
+        A.tap_svc.save_settings({'enabled': True})
+        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()), \
+                mock.patch.object(A.tap_svc, 'capture', side_effect=spy_capture):
+            r = self.c.post(
+                '/v1/messages',
+                headers={'x-api-key': self.key, 'anthropic-version': '2023-06-01'},
+                json={
+                    'model': 'glm-5.2',
+                    'max_tokens': 64,
+                    'stream': True,
+                    'messages': [{'role': 'user', 'content': 'ping'}],
+                },
+            )
+
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertGreaterEqual(
+            r.content.count(b': keep-alive\n\n'), 3,
+            f'空 delta 与 : keepalive 均应输出保活注释帧：{r.content!r}',
+        )
+
+        event_types: list[str] = []
+        text_parts: list[str] = []
+        for line in r.content.decode('utf-8').splitlines():
+            if not line.startswith('data:'):
+                continue
+            payload = json.loads(line[5:].strip())
+            kind = payload.get('type', '')
+            event_types.append(kind)
+            if kind == 'content_block_delta':
+                delta_obj = payload.get('delta') or {}
+                if delta_obj.get('type') == 'text_delta':
+                    text_parts.append(delta_obj.get('text', ''))
+
+        self.assertEqual(''.join(text_parts), 'Anthropic OK')
+        self.assertEqual(event_types[0], 'message_start')
+        self.assertIn('content_block_start', event_types)
+        self.assertIn('content_block_delta', event_types)
+        self.assertIn('content_block_stop', event_types)
+        self.assertIn('message_delta', event_types)
+        self.assertEqual(event_types[-1], 'message_stop')
+
+        self.assertEqual(len(captured), 1)
+        client_resp = captured[0].get('client_response') or ''
+        self.assertIn('message_start', client_resp)
+        self.assertIn('message_stop', client_resp)
+        self.assertNotIn(': keep-alive', client_resp)
+
+
 if __name__ == '__main__':
     unittest.main()
