@@ -971,6 +971,22 @@ class _StreamTranslator:
 # 缓冲会一直长下去直至吃光内存——所以到上限就中止转发并落一条日志。
 # 1 MiB 远大于任何正常的单行 SSE（含大段 tool_use 参数也只几十 KB）。
 MAX_SSE_BUFFER = 1 << 20
+KEEPALIVE_FRAME = b': keep-alive\n\n'
+KEEPALIVE_MIN_INTERVAL = 5.0
+
+
+def _is_empty_delta_heartbeat(obj: dict) -> bool:
+    """识别上游 v1 合成流等待期下发的空 delta 保活数据帧（无正文/工具/结束原因/用量）。"""
+    if obj.get('usage'):
+        return False
+    choices = obj.get('choices')
+    if not isinstance(choices, list) or len(choices) != 1:
+        return False
+    c0 = choices[0]
+    if not isinstance(c0, dict) or c0.get('finish_reason'):
+        return False
+    delta = c0.get('delta')
+    return isinstance(delta, dict) and not delta
 
 
 @router.post('/v1/messages')
@@ -1163,6 +1179,7 @@ async def messages(request: Request):
         # 断开后走下面既有的 error 事件收尾（发在 message_stop 之前）。
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
+        last_yield_at = time.monotonic()
 
         try:
             async for chunk in resp.aiter_bytes():
@@ -1213,6 +1230,11 @@ async def messages(request: Request):
                 while '\n' in pending:
                     line, pending = pending.split('\n', 1)
                     line = line.strip()
+                    if line.startswith(':'):
+                        if not translator.finished:
+                            yield KEEPALIVE_FRAME
+                            last_yield_at = time.monotonic()
+                        continue
                     if not line.startswith('data:'):
                         continue
                     raw = line[5:].strip()
@@ -1246,9 +1268,18 @@ async def messages(request: Request):
                     if isinstance(frame_usage, dict):
                         usage.update(frame_usage)
 
-                    for event in translator.feed(obj):
-                        client_stream.feed(event.decode('utf-8', 'ignore'))
-                        yield event
+                    events = translator.feed(obj)
+                    if events:
+                        for event in events:
+                            client_stream.feed(event.decode('utf-8', 'ignore'))
+                            yield event
+                        last_yield_at = time.monotonic()
+                    elif not translator.finished and (
+                        _is_empty_delta_heartbeat(obj)
+                        or time.monotonic() - last_yield_at >= KEEPALIVE_MIN_INTERVAL
+                    ):
+                        yield KEEPALIVE_FRAME
+                        last_yield_at = time.monotonic()
 
                     if translator.saw_content and first_token_ms is None:
                         first_token_ms = int((time.time() - started) * 1000)

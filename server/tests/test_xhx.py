@@ -1556,6 +1556,160 @@ class StreamReliabilityAndCompatTest(_TempDb):
         self.assertGreaterEqual(v2_blocked.await_count, 1)
         self.assertEqual(v1_fallback.await_count, 1, '所有候选账号 v2 受限后必须降级 chat_v1 成功返回')
 
+    def test_wrap_v2_sse_emits_keepalive_on_line_boundary_and_releases_account(self) -> None:
+        acct = xhxaccounts.pick(set(), 'sn-kimi-k3-1-pro')
+        self.assertIsNotNone(acct)
+        aid = acct['id']
+        self.assertEqual(xhxaccounts._in_flight.get(aid, 0), 1)
+
+        closed = False
+        finished_cb = 0
+
+        class _SlowV2Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream; charset=utf-8'}
+
+            async def aiter_raw(self):
+                # 首包前静默超过心跳间隔（at_line_start=True -> 应产出 keep-alive）
+                await asyncio.sleep(0.08)
+                yield (
+                    b'data: {"id":"v2-hb","object":"chat.completion.chunk","created":1,'
+                    b'"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
+                )
+                # 完整换行帧后再次静默超过心跳间隔（at_line_start=True -> 应再次产出 keep-alive）
+                await asyncio.sleep(0.08)
+                yield (
+                    b'data: {"id":"v2-hb","object":"chat.completion.chunk","created":1,'
+                    b'"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n'
+                )
+
+            async def aclose(self) -> None:
+                nonlocal closed
+                closed = True
+
+        def on_finish() -> None:
+            nonlocal finished_cb
+            finished_cb += 1
+
+        async def consume() -> list[bytes]:
+            wrapped = xhxupstream._wrap_v2_sse(
+                _SlowV2Resp(), aid, xhxaccounts.label(acct), on_clean_finish=on_finish,  # type: ignore[arg-type]
+            )
+            out: list[bytes] = []
+            try:
+                async for chunk in wrapped.aiter_bytes():
+                    out.append(chunk)
+            finally:
+                await wrapped.aclose()
+            return out
+
+        with mock.patch.object(xhxupstream, 'HEARTBEAT_EVERY', 0.03):
+            chunks = _run(consume())
+
+        raw = b''.join(chunks)
+        self.assertGreaterEqual(raw.count(b': keep-alive\n\n'), 2, f'静默期应产出至少 2 个心跳帧：{raw!r}')
+        frames = _frames(raw)
+        self.assertEqual(frames[-1], '[DONE]')
+        self.assertEqual(frames[1]['choices'][0]['delta']['content'], 'done')
+        self.assertTrue(closed, '流结束后必须关闭底层响应')
+        self.assertEqual(finished_cb, 1, '正常读完应触发 on_clean_finish')
+        self.assertEqual(xhxaccounts._in_flight.get(aid, 0), 0, '流结束后必须释放账号在途计数')
+
+    def test_wrap_v2_sse_never_injects_keepalive_mid_line(self) -> None:
+        acct = xhxaccounts.pick(set(), 'sn-kimi-k3-1-pro')
+        self.assertIsNotNone(acct)
+        aid = acct['id']
+
+        class _SplitLineV2Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream; charset=utf-8'}
+
+            async def aiter_raw(self):
+                # 第一个 TCP 分片停在一行 JSON 半中间（不以 \n 结尾）
+                yield b'data: {"id":"v2-split","object":"chat.completion.chunk","choices":[{"index":0,"delta":'
+                # 半行中间暂停超过 2 个心跳周期：at_line_start=False，绝不能插入 : keep-alive\n\n！
+                await asyncio.sleep(0.09)
+                yield b'{"content":"intact-json"},"finish_reason":null}]}\n\n'
+                # 行完整结束后暂停超过心跳周期：此时处于行首边界，允许发心跳
+                await asyncio.sleep(0.08)
+                yield (
+                    b'data: {"id":"v2-split","object":"chat.completion.chunk",'
+                    b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n'
+                )
+
+            async def aclose(self) -> None:
+                return None
+
+        async def consume() -> bytes:
+            wrapped = xhxupstream._wrap_v2_sse(
+                _SplitLineV2Resp(), aid, xhxaccounts.label(acct),  # type: ignore[arg-type]
+            )
+            buf = bytearray()
+            try:
+                async for chunk in wrapped.aiter_bytes():
+                    buf.extend(chunk)
+            finally:
+                await wrapped.aclose()
+            return bytes(buf)
+
+        with mock.patch.object(xhxupstream, 'HEARTBEAT_EVERY', 0.03):
+            raw = _run(consume())
+
+        # 1) 完整行之后的静默期确实产出了心跳帧
+        self.assertIn(b': keep-alive\n\n', raw)
+        # 2) 半行分片未被心跳帧劈开，所有 data: 行 JSON 100% 完整可解析
+        parsed_frames = _frames(raw)
+        self.assertEqual(parsed_frames[-1], '[DONE]')
+        self.assertEqual(parsed_frames[0]['choices'][0]['delta']['content'], 'intact-json')
+        self.assertEqual(parsed_frames[1]['choices'][0]['finish_reason'], 'stop')
+        self.assertEqual(xhxaccounts._in_flight.get(aid, 0), 0)
+
+    def test_wrap_v2_sse_early_close_cancels_pending_read_and_releases_account(self) -> None:
+        acct = xhxaccounts.pick(set(), 'sn-kimi-k3-1-pro')
+        self.assertIsNotNone(acct)
+        aid = acct['id']
+        closed = False
+        finished_cb = 0
+
+        class _HangingV2Resp:
+            status_code = 200
+            headers = {'content-type': 'text/event-stream; charset=utf-8'}
+
+            async def aiter_raw(self):
+                await asyncio.sleep(10.0)
+                yield b'data: [DONE]\n\n'
+
+            async def aclose(self) -> None:
+                nonlocal closed
+                closed = True
+
+        def on_finish() -> None:
+            nonlocal finished_cb
+            finished_cb += 1
+
+        async def consume_first_and_abort() -> bytes:
+            wrapped = xhxupstream._wrap_v2_sse(
+                _HangingV2Resp(), aid, xhxaccounts.label(acct), on_clean_finish=on_finish,  # type: ignore[arg-type]
+            )
+            first = b''
+            try:
+                async for chunk in wrapped.aiter_bytes():
+                    first = chunk
+                    break
+            finally:
+                await wrapped.aclose()
+            return first
+
+        with mock.patch.object(xhxupstream, 'HEARTBEAT_EVERY', 0.03):
+            got = _run(consume_first_and_abort())
+
+        self.assertEqual(got, b': keep-alive\n\n')
+        self.assertTrue(closed, '提前断开时必须关闭上游响应')
+        self.assertEqual(finished_cb, 0, '中途断开不应触发 on_clean_finish')
+        self.assertEqual(xhxaccounts._in_flight.get(aid, 0), 0, '中途断开必须正常释放账号')
+
 
 if __name__ == '__main__':
     unittest.main()
