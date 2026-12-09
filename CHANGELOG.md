@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.2.9（2026-12-09）
+
+### 根治客户端断连 `anyio` 取消作用域截断引发的 `httpx` 连接池 `ACTIVE` 泄漏死锁
+- **独立上下文异步任务与 `anyio` 取消屏蔽清理（根治 500 槽位耗尽与 `asynchronous generator is already running`）**：新增 `config.spawn_detached_task()`（以独立 `contextvars.Context()` 启动内部读取与合成流任务，阻断外层 Starlette `anyio` `CancelScope` 穿透误杀 `httpcore` 内部 `anyio.Lock`）与 `config.shield_cancel()`（`anyio.CancelScope(shield=True)`）；全面加固 `DisconnectAwareByteReader`、`await_with_disconnect`、`GuardedStreamingResponse`（覆盖生成器未首次迭代即断连场景）、`_GenStream`、`_synth_stream`、`_wrap_v2_sse`、`_office` 以及 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/playground/chat` 的 `finally` 清理链路，确保内部读取任务 100% 退出后再关闭异步生成器与底层 `httpx.Response`，彻底消除 `499` 客户端断连后的孤儿 `ACTIVE` 连接与 `CLOSE-WAIT` 套接字堆积。
+- **补齐 `_chat_timeout()` 连接池排队超时（`XHX_POOL_TIMEOUT=15s`）并阻断 `PoolTimeout` 无效换号重试**：修复 `xhx._chat_timeout()` 未显式指定 `pool` 超时而隐式继承 `XHX_CHAT_TIMEOUT=600s` 的隐患（现显式配置 `pool=15.0s, write=120.0s`）；在 `_v1_call` 与 `_v2_stream` 的 `TransportError` 换号重试条件中显式排除 `httpx.PoolTimeout`，本机连接池满载时立即快速失败返回 `502` 而不再空转重试 3 次。
+- **连接池孤儿 `ACTIVE` 连接自愈保险丝（Defense-in-Depth）**：新增 `config.reap_orphan_pool_connections()`，在周期性巡检及捕获 `httpx.PoolTimeout` 时自动扫描并关闭已脱离 `_requests` 队列却仍滞留在非 `IDLE`/`CLOSED` 态的孤儿连接。
+
 ## v1.2.8（2026-12-09）
 
 ### 模型级并发舱壁零泄漏重构与合成流延迟选号归属修复

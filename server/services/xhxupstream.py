@@ -194,26 +194,36 @@ class _GenStream(httpx.AsyncByteStream):
             return
         self._closed = True
         if self._on_close is not None:
-            res = self._on_close()
-            if inspect.isawaitable(res):
-                await res
+            with config.shield_cancel():
+                res = self._on_close()
+                if inspect.isawaitable(res):
+                    await res
 
     async def __aiter__(self):  # noqa: ANN204
         try:
             async for chunk in self._agen:
                 yield chunk
         finally:
-            await self._run_on_close()
+            with config.shield_cancel():
+                try:
+                    aclose_fn = getattr(self._agen, 'aclose', None)
+                    if aclose_fn is not None:
+                        await aclose_fn()
+                except RuntimeError:
+                    pass
+                finally:
+                    await self._run_on_close()
 
     async def aclose(self) -> None:
-        try:
-            aclose_fn = getattr(self._agen, 'aclose', None)
-            if aclose_fn is not None:
-                await aclose_fn()
-        except RuntimeError:
-            pass
-        finally:
-            await self._run_on_close()
+        with config.shield_cancel():
+            try:
+                aclose_fn = getattr(self._agen, 'aclose', None)
+                if aclose_fn is not None:
+                    await aclose_fn()
+            except RuntimeError:
+                pass
+            finally:
+                await self._run_on_close()
 
 
 def _sse_response(agen: AsyncIterator[bytes], account: str = '',
@@ -469,7 +479,7 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
                 err_payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
                 last = (502, err_payload, label)
                 if (isinstance(exc, httpx.TransportError)
-                        and not isinstance(exc, httpx.ReadTimeout)
+                        and not isinstance(exc, (httpx.ReadTimeout, httpx.PoolTimeout))
                         and len(tried) < 3):
                     logger.warning('llm/v1 传输波动（%s），换账号重试（第 %d 次）', err_text(exc), len(tried))
                     continue
@@ -587,7 +597,7 @@ async def _synth_stream(body: dict) -> httpx.Response:
     opts = body.get('stream_options')
     include_usage = isinstance(opts, dict) and opts.get('include_usage') is True
     track: dict[str, Any] = {}
-    task = asyncio.create_task(_v1_call(body, track))
+    task = config.spawn_detached_task(_v1_call(body, track))
     try:
         done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
         if not done and track.get('rescuing'):
@@ -595,6 +605,7 @@ async def _synth_stream(body: dict) -> httpx.Response:
     except BaseException:
         if not task.done():
             task.cancel()
+        with config.shield_cancel():
             try:
                 await task
             except (BaseException, asyncio.CancelledError):
@@ -618,6 +629,7 @@ async def _synth_stream(body: dict) -> httpx.Response:
         cleaned = True
         if not task.done():
             task.cancel()
+        with config.shield_cancel():
             try:
                 await task
             except (BaseException, asyncio.CancelledError):
@@ -683,26 +695,48 @@ async def _paced_iter(frames: list[bytes]):
 def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
                  *, on_clean_finish=None) -> httpx.Response:
     cleaned = False
+    next_task: asyncio.Task | None = None
+    aiter: Any = None
 
     async def cleanup() -> None:
-        nonlocal cleaned
-        if cleaned:
+        nonlocal cleaned, next_task, aiter
+        t = next_task
+        next_task = None
+        if t is not None and not t.done():
+            t.cancel()
+        if cleaned and t is None:
             return
+        first_clean = not cleaned
         cleaned = True
-        try:
-            await resp.aclose()
-        finally:
-            xhxaccounts.release(account_id)
+        aiter_ref = aiter
+        aiter = None
+        with config.shield_cancel():
+            if t is not None:
+                try:
+                    await t
+                except (BaseException, asyncio.CancelledError):
+                    pass
+            aclose_fn = getattr(aiter_ref, 'aclose', None)
+            if aclose_fn is not None:
+                try:
+                    await aclose_fn()
+                except RuntimeError:
+                    pass
+            if first_clean:
+                try:
+                    await resp.aclose()
+                finally:
+                    xhxaccounts.release(account_id)
 
     async def gen():
+        nonlocal next_task, aiter
         clean = False
-        aiter = resp.aiter_raw()
-        next_task: asyncio.Task | None = None
+        aiter = resp.aiter_raw().__aiter__()
         at_line_start = True
         try:
             while True:
                 if next_task is None:
-                    next_task = asyncio.create_task(aiter.__anext__())
+                    next_task = config.spawn_detached_task(aiter.__anext__())
                 done, _ = await asyncio.wait({next_task}, timeout=HEARTBEAT_EVERY)
                 if not done:
                     if at_line_start:
@@ -719,14 +753,17 @@ def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
                     yield chunk
             clean = True
         finally:
-            if next_task is not None:
-                if not next_task.done():
-                    next_task.cancel()
-                try:
-                    await next_task
-                except (BaseException, asyncio.CancelledError):
-                    pass
-            await cleanup()
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+            with config.shield_cancel():
+                if next_task is not None:
+                    t = next_task
+                    next_task = None
+                    try:
+                        await t
+                    except (BaseException, asyncio.CancelledError):
+                        pass
+                await cleanup()
             if clean and on_clean_finish is not None:
                 try:
                     on_clean_finish()
@@ -737,8 +774,11 @@ def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
 
 
 async def _read_v2_error(resp: httpx.Response) -> tuple[int, Any]:
-    raw = await resp.aread()
-    await resp.aclose()
+    try:
+        raw = await resp.aread()
+    finally:
+        with config.shield_cancel():
+            await resp.aclose()
     try:
         payload: Any = json.loads(raw.decode('utf-8', errors='replace'))
     except Exception:  # noqa: BLE001
@@ -779,7 +819,9 @@ async def _v2_stream(body: dict, *, fallback: bool) -> httpx.Response:
                 resp = await xhx.chat_v2_open(acct['token'], send_body)
             except Exception as exc:  # noqa: BLE001
                 last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
-                if isinstance(exc, httpx.TransportError) and len(tried) < 2:
+                if (isinstance(exc, httpx.TransportError)
+                        and not isinstance(exc, (httpx.ReadTimeout, httpx.PoolTimeout))
+                        and len(tried) < 2):
                     logger.warning('llm/v2 传输波动（%s），换连接重试一次', err_text(exc))
                     continue
                 logger.warning('llm/v2 请求失败（%s）%s', err_text(exc), '，降级为 v1 合成流' if fallback else '')
@@ -973,10 +1015,11 @@ async def _office(body: dict) -> httpx.Response:
                     if cleaned:
                         return
                     cleaned = True
-                    try:
-                        await resp.aclose()
-                    finally:
-                        xhxaccounts.release(account_id)
+                    with config.shield_cancel():
+                        try:
+                            await resp.aclose()
+                        finally:
+                            xhxaccounts.release(account_id)
 
                 def chunk(delta: dict, finish: str | None = None) -> bytes:
                     return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
@@ -1024,8 +1067,11 @@ async def _office(body: dict) -> httpx.Response:
                         finish = ev['finish']
                         usage = ev.get('usage')
             finally:
-                await resp.aclose()
-                xhxaccounts.release(account_id)
+                with config.shield_cancel():
+                    try:
+                        await resp.aclose()
+                    finally:
+                        xhxaccounts.release(account_id)
             if error:
                 return _json_response(502, _oai_error(502, error, 'upstream_error'), label)
             completion = {
@@ -1036,9 +1082,14 @@ async def _office(body: dict) -> httpx.Response:
             if usage:
                 completion['usage'] = usage
             return _json_response(200, completion, label)
-        raw = await resp.aread()
-        await resp.aclose()
-        xhxaccounts.release(acct['id'])
+        try:
+            raw = await resp.aread()
+        finally:
+            with config.shield_cancel():
+                try:
+                    await resp.aclose()
+                finally:
+                    xhxaccounts.release(acct['id'])
         try:
             payload: Any = json.loads(raw.decode('utf-8', errors='replace'))
         except Exception:  # noqa: BLE001

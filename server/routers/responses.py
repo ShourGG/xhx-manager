@@ -1910,41 +1910,57 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         account_expected=gateway._account_expected_after_error(exc))
         return _failed(f'上游不可用：{exc}', 502)
 
-    # 上游直接报错：**开流之前**用真实状态码回掉。
-    # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
-    # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
-    if resp.status_code >= 400:
-        raw = b''
-        try:
-            # send(..., stream=True) returns an HTTPX Response, which does not
-            # implement the async context-manager protocol. Read it directly.
-            raw = await resp.aread()
-        except Exception:  # noqa: BLE001
-            raw = b''
-        finally:
-            await resp.aclose()
-            await client.aclose()
-        full_text = raw.decode('utf-8', errors='replace')
-        text = full_text[:500]
-        parsed = None
-        try:
-            parsed = json.loads(full_text)
-        except ValueError:
-            pass
-        latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
-                        ua, text, True, effort=effort,
-                        account=gateway.upstream_account(resp))
-        err_type, err_code = _upstream_error_meta(parsed, resp.status_code)
-        return _failed(_upstream_error_text(parsed, None, fallback=text),
-                       resp.status_code, err_type=err_type, code=err_code,
-                       hint=gateway._error_hint(parsed))
+    upstream_closed = False
 
-    # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
-    raw_stream = tap_svc.RawStream()
-    # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，
-    # 这一份才是客户端手里的报文。
-    client_stream = tap_svc.RawStream()
+    async def _close_upstream() -> None:
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        with config.shield_cancel():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
+
+    try:
+        # 上游直接报错：**开流之前**用真实状态码回掉。
+        # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
+        # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
+        if resp.status_code >= 400:
+            raw = b''
+            try:
+                # send(..., stream=True) returns an HTTPX Response, which does not
+                # implement the async context-manager protocol. Read it directly.
+                raw = await resp.aread()
+            except Exception:  # noqa: BLE001
+                raw = b''
+            finally:
+                await _close_upstream()
+            full_text = raw.decode('utf-8', errors='replace')
+            text = full_text[:500]
+            parsed = None
+            try:
+                parsed = json.loads(full_text)
+            except ValueError:
+                pass
+            latency = int((time.time() - started) * 1000)
+            gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
+                            ua, text, True, effort=effort,
+                            account=gateway.upstream_account(resp))
+            err_type, err_code = _upstream_error_meta(parsed, resp.status_code)
+            return _failed(_upstream_error_text(parsed, None, fallback=text),
+                           resp.status_code, err_type=err_type, code=err_code,
+                           hint=gateway._error_hint(parsed))
+
+        # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
+        raw_stream = tap_svc.RawStream()
+        # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，
+        # 这一份才是客户端手里的报文。
+        client_stream = tap_svc.RawStream()
+    except BaseException:
+        await _close_upstream()
+        raise
 
     async def gen():
         pending = ''
@@ -2078,9 +2094,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 error_text = 'client disconnected'
             raise
         finally:
-            await reader.aclose()
-            await resp.aclose()
-            await client.aclose()
+            with config.shield_cancel():
+                try:
+                    await reader.aclose()
+                finally:
+                    await _close_upstream()
             latency = int((time.time() - started) * 1000)
             # token 用量必须从 translator 攒下的 usage 取（上游在末帧给）。
             #
@@ -2113,7 +2131,14 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 trace_id=trace_id, client_response=client_stream.text() or None,
             )
 
-    return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
+    try:
+        return gateway.GuardedStreamingResponse(
+            gen(), status_code=200, media_type='text/event-stream',
+            on_abort=_close_upstream,
+        )
+    except BaseException:
+        await _close_upstream()
+        raise
 
 
 @router.post('/v1/responses')

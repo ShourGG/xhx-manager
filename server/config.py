@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import time
@@ -33,7 +36,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.8'
+APP_VERSION = '1.2.9'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -76,6 +79,8 @@ XHX_SYNTH_PACE_MS = max(0, _env_int('XHX_SYNTH_PACE_MS', 8))
 XHX_CHAT_TIMEOUT = max(30, _env_int('XHX_CHAT_TIMEOUT', 600))
 # llm/v2 原生 SSE 流的单帧读超时（秒）：收到任意字节都会刷新，避免跨境死连接白挂 600 秒。
 XHX_V2_READ_TIMEOUT = max(30, _env_int('XHX_V2_READ_TIMEOUT', 150))
+# 出站连接池等待空闲连接槽位的最大排队秒数（默认 15s < XHX_SYNTH_COMMIT_AFTER=45s，杜绝隐式继承 600s 读超时）。
+XHX_POOL_TIMEOUT = max(1, _env_int('XHX_POOL_TIMEOUT', 15))
 # 单账号同时在途的对话请求上限（0 = 不限）。
 XHX_MAX_IN_FLIGHT = max(0, _env_int('XHX_MAX_IN_FLIGHT', 0))
 # llm/v2 单账号在途并发上限（防止少量刚解封 v2 账号被瞬间涌入的几百并发再次打进 200108/200109，超出部分自动溢出走 v1）。
@@ -290,6 +295,90 @@ def global_http_proxy() -> str:
 
 def new_secret() -> str:
     return secrets.token_urlsafe(48)
+
+
+_pool_logger = logging.getLogger('workbuddy.pool')
+
+
+def shield_cancel():
+    """在 Starlette/anyio 已取消的 CancelScope 内屏蔽二次取消中断，确保 aclose/task 回收完整执行。"""
+    try:
+        import anyio
+        return anyio.CancelScope(shield=True)
+    except Exception:  # noqa: BLE001
+        return contextlib.nullcontext()
+
+
+def spawn_detached_task(coro):  # noqa: ANN001, ANN201
+    """创建不继承外层 Starlette/anyio CancelScope 上下文变量的独立异步任务，
+    防止子任务内 httpcore 的 anyio.Lock 被父级已取消作用域误杀导致连接池 ACTIVE 泄漏。"""
+    ctx = contextvars.Context()
+    try:
+        return asyncio.create_task(coro, context=ctx)
+    except TypeError:  # pragma: no cover
+        return ctx.run(asyncio.create_task, coro)
+
+
+def _iter_httpcore_pools(client) -> list:  # noqa: ANN001
+    raw = getattr(client, '_client', client)
+    transport = getattr(raw, '_transport', None)
+    if transport is None:
+        return []
+    pools = []
+    for tr in (transport, getattr(transport, '_proxied', None), getattr(transport, '_direct', None)):
+        pool = getattr(tr, '_pool', None)
+        if pool is not None and hasattr(pool, '_connections') and hasattr(pool, '_requests'):
+            pools.append(pool)
+    return pools
+
+
+async def reap_orphan_pool_connections(client=None) -> int:  # noqa: ANN001
+    """自愈保险丝（Defense-in-Depth）：回收连接池中已无任何在途 PoolRequest 引用却卡在非 IDLE/CLOSED 态的孤儿连接。"""
+    if client is not None:
+        targets = [client]
+    else:
+        try:
+            cur_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+        targets = [entry[1] for entry in list(_CLIENTS.values())
+                   if entry[0] is cur_loop and not entry[1].is_closed]
+
+    reaped = 0
+    for target in targets:
+        for pool in _iter_httpcore_pools(target):
+            orphans = []
+            closing = []
+            lock = getattr(pool, '_optional_thread_lock', None)
+            with (lock if lock is not None else contextlib.nullcontext()):
+                bound = {getattr(req, 'connection', None) for req in pool._requests}
+                bound.discard(None)
+                for conn in list(pool._connections):
+                    try:
+                        idle = conn.is_idle()
+                        closed = conn.is_closed()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if closed:
+                        pool._connections.remove(conn)
+                    elif not idle and conn not in bound:
+                        pool._connections.remove(conn)
+                        orphans.append(conn)
+                if orphans:
+                    assign_fn = getattr(pool, '_assign_requests_to_connections', None)
+                    if callable(assign_fn):
+                        closing = list(assign_fn() or ())
+            if orphans or closing:
+                reaped += len(orphans)
+                with shield_cancel():
+                    for conn in (*closing, *orphans):
+                        try:
+                            await conn.aclose()
+                        except Exception:  # noqa: BLE001
+                            continue
+    if reaped:
+        _pool_logger.warning('连接池自愈保险丝已回收 %d 条孤儿 ACTIVE 连接', reaped)
+    return reaped
 
 
 # ── 出站客户端池（issue #144）────────────────────────────────
