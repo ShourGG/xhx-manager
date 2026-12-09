@@ -26,6 +26,7 @@ office 的信封流在这里翻译成标准 OpenAI 流 / 补全。
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import inspect
 import json
 import logging
@@ -267,9 +268,64 @@ async def _rescue_v1_climb(body: dict, token: str, label: str,
 
 # ── v1 模型级并发舱壁 + 非流式调用（带事前记忆直出 + 换号重试）──────
 
+class _ModelBulkhead:
+    """单线程事件循环下零竞态、取消/超时 100% 不漏槽位的模型级并发控制器。
+
+    标准库 `asyncio.wait_for(sem.acquire(), timeout)` 在 `sem.release()` 唤醒 waiter
+    的同一事件循环 tick 内若恰逢外层 `task.cancel()` 或超时触发，会在返回给调用方置位
+    `acquired = True` 之前抛出 `CancelledError` / `TimeoutError`，导致高并发下永久漏槽位。
+    本类通过显式所有权移交与异常分支回退守卫彻底消除该竞态。
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit <= 0:
+            raise ValueError('limit must be > 0')
+        self._limit = int(limit)
+        self._active = 0
+        self._waiters: deque[asyncio.Future[bool]] = deque()
+
+    def locked(self) -> bool:
+        return self._active >= self._limit or any(not w.done() for w in self._waiters)
+
+    async def acquire(self, timeout: float) -> None:
+        while self._waiters and self._waiters[0].done():
+            self._waiters.popleft()
+        if self._active < self._limit and not self._waiters:
+            self._active += 1
+            return
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        self._waiters.append(fut)
+
+        def _on_timeout() -> None:
+            if not fut.done():
+                fut.set_exception(TimeoutError())
+
+        timer = loop.call_later(timeout, _on_timeout)
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                self.release()
+            raise
+        finally:
+            timer.cancel()
+            if not fut.done():
+                fut.cancel()
+
+    def release(self) -> None:
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(True)
+                return
+        self._active = max(0, self._active - 1)
+
+
 _MODEL_BULKHEADS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
-    tuple[str, tuple[tuple[str, int], ...], dict[int, asyncio.Semaphore]],
+    tuple[str, tuple[tuple[str, int], ...], dict[int, _ModelBulkhead]],
 ] = weakref.WeakKeyDictionary()
 
 
@@ -292,8 +348,8 @@ def _parse_model_concurrency(raw: str) -> tuple[tuple[str, int], ...]:
     return tuple(rules)
 
 
-def _get_model_v1_semaphore(model: str) -> asyncio.Semaphore | None:
-    """按当前事件循环与 XHX_MODEL_CONCURRENCY 获取匹配的模型级 v1 舱壁信号量。"""
+def _get_model_v1_bulkhead(model: str) -> _ModelBulkhead | None:
+    """按当前事件循环与 XHX_MODEL_CONCURRENCY 获取匹配的模型级 v1 并发舱壁控制器。"""
     raw = str(getattr(config, 'XHX_MODEL_CONCURRENCY', '') or '').strip()
     if not raw or not model:
         return None
@@ -304,14 +360,17 @@ def _get_model_v1_semaphore(model: str) -> asyncio.Semaphore | None:
     entry = _MODEL_BULKHEADS.get(loop)
     if entry is None or entry[0] != raw:
         rules = _parse_model_concurrency(raw)
-        sems = {idx: asyncio.Semaphore(lim) for idx, (_pat, lim) in enumerate(rules)}
-        entry = (raw, rules, sems)
+        bulkheads = {idx: _ModelBulkhead(lim) for idx, (_pat, lim) in enumerate(rules)}
+        entry = (raw, rules, bulkheads)
         _MODEL_BULKHEADS[loop] = entry
-    _, rules, sems = entry
+    _, rules, bulkheads = entry
     for idx, (pat_l, _lim) in enumerate(rules):
         if pat_l in model_l:
-            return sems[idx]
+            return bulkheads[idx]
     return None
+
+
+_get_model_v1_semaphore = _get_model_v1_bulkhead
 
 
 def _has_history(body: dict) -> bool:
@@ -328,13 +387,13 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
     if xhxaccounts.model_unavailable_everywhere(model):
         return 404, _model_missing(model), ''
 
-    sem = _get_model_v1_semaphore(model)
+    bulkhead = _get_model_v1_bulkhead(model)
     acquired = False
-    if sem is not None:
-        raw_q_timeout = getattr(config, 'XHX_MODEL_QUEUE_TIMEOUT', 120)
-        q_timeout = max(0.001, float(120 if raw_q_timeout is None else raw_q_timeout))
+    if bulkhead is not None:
+        raw_q_timeout = getattr(config, 'XHX_MODEL_QUEUE_TIMEOUT', 35)
+        q_timeout = max(0.001, float(35 if raw_q_timeout is None else raw_q_timeout))
         try:
-            await asyncio.wait_for(sem.acquire(), timeout=q_timeout)
+            await bulkhead.acquire(q_timeout)
             acquired = True
         except (asyncio.TimeoutError, TimeoutError):
             return (
@@ -367,6 +426,9 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
             label = xhxaccounts.label(acct)
             if track is not None:
                 track['label'] = label
+                resp_ref = track.get('resp')
+                if isinstance(resp_ref, httpx.Response) and label:
+                    resp_ref.headers[ACCOUNT_HEADER] = _header_safe(label)
             try:
                 status, payload = await xhx.chat_v1(acct['token'], send_body)
                 if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
@@ -429,8 +491,8 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
             break
         return last
     finally:
-        if acquired and sem is not None:
-            sem.release()
+        if acquired and bulkhead is not None:
+            bulkhead.release()
 
 
 def _model_missing(model: str) -> dict:
@@ -524,7 +586,7 @@ async def _synth_stream(body: dict) -> httpx.Response:
     model = str(body.get('model') or '')
     opts = body.get('stream_options')
     include_usage = isinstance(opts, dict) and opts.get('include_usage') is True
-    track: dict[str, str] = {}
+    track: dict[str, Any] = {}
     task = asyncio.create_task(_v1_call(body, track))
     try:
         done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
@@ -574,7 +636,9 @@ async def _synth_stream(body: dict) -> httpx.Response:
                     break
                 # 空 delta 的数据帧：保持连接与网关空闲看门狗，客户端不会显示任何内容
                 yield beat({})
-            status, payload, _label = task.result()
+            status, payload, final_label = task.result()
+            if final_label:
+                resp.headers[ACCOUNT_HEADER] = _header_safe(final_label)
             if status != 200:
                 yield _frame(payload if isinstance(payload, dict) else _oai_error(status, str(payload)))
                 yield DONE
@@ -584,7 +648,9 @@ async def _synth_stream(body: dict) -> httpx.Response:
         finally:
             await cleanup()
 
-    return _sse_response(gen(), track.get('label', ''), on_close=cleanup)
+    resp = _sse_response(gen(), track.get('label', ''), on_close=cleanup)
+    track['resp'] = resp
+    return resp
 
 
 async def _iter(frames: list[bytes]):

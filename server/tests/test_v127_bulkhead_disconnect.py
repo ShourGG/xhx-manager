@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import random
 import sys
 import tempfile
 import time
@@ -89,7 +90,7 @@ class _TempEnvTest(unittest.TestCase):
 
 class ConfigDefaultsAndV2InFlightTest(_TempEnvTest):
     def test_version_and_browser_user_agent_defaults(self) -> None:
-        self.assertEqual(config.APP_VERSION, '1.2.7')
+        self.assertEqual(config.APP_VERSION, '1.2.8')
         self.assertEqual(
             config.XHX_USER_AGENT,
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -99,7 +100,8 @@ class ConfigDefaultsAndV2InFlightTest(_TempEnvTest):
         self.assertEqual(xhx.headers('tok')['user-agent'], config.XHX_USER_AGENT)
         self.assertEqual(config.XHX_V2_MAX_IN_FLIGHT, 1)
         self.assertEqual(config.XHX_MODEL_CONCURRENCY, '')
-        self.assertEqual(config.XHX_MODEL_QUEUE_TIMEOUT, 120)
+        self.assertEqual(config.XHX_MODEL_QUEUE_TIMEOUT, 35)
+        self.assertLess(config.XHX_MODEL_QUEUE_TIMEOUT, config.XHX_SYNTH_COMMIT_AFTER)
 
     def test_v2_single_account_concurrency_overflows_second_request_to_v1(self) -> None:
         self._add_account('u-only', '单号')
@@ -423,6 +425,266 @@ class ModelBulkheadAndGenStreamLeakTest(_TempEnvTest):
 
         asyncio.run(check_synth_unconsumed())
 
+    def test_v128_bulkhead_same_tick_cancel_and_timeout_100_concurrency_zero_leak(self) -> None:
+        # 补足 4 个账号，确保 limit=4 的 4 个并发槽位可同时直达上游不撞单号争用
+        self._add_account('u-3', '三号')
+        self._add_account('u-4', '四号')
+
+        active_v1 = 0
+        max_active_v1 = 0
+
+        async def stress_scenario() -> None:
+            nonlocal active_v1, max_active_v1
+            loop = asyncio.get_running_loop()
+            bulkhead = xhxupstream._get_model_v1_bulkhead('sn-kimi-k3-1-pro')
+            self.assertIsNotNone(bulkhead)
+            assert bulkhead is not None
+            self.assertEqual(bulkhead._limit, 4)
+
+            # 阶段 1：精确构造「release() 原子移交槽位给 waiter fut 的同一事件循环 tick 内 task.cancel()」必现碰撞
+            hold_gates = [asyncio.Event() for _ in range(4)]
+            holders_entered = [asyncio.Event() for _ in range(4)]
+
+            async def gated_v1(_token: str, body: dict):
+                idx = int(body['messages'][0]['content'])
+                if idx < 4:
+                    holders_entered[idx].set()
+                    await hold_gates[idx].wait()
+                return 200, COMPLETION_OK
+
+            with mock.patch.object(xhx, 'chat_v1', gated_v1), \
+                    mock.patch.object(config, 'XHX_MODEL_QUEUE_TIMEOUT', 5.0):
+                holders = [
+                    asyncio.create_task(xhxupstream._v1_call({
+                        'model': 'sn-kimi-k3-1-pro',
+                        'messages': [{'role': 'user', 'content': str(i)}],
+                    }))
+                    for i in range(4)
+                ]
+                for ev in holders_entered:
+                    await ev.wait()
+                self.assertEqual(bulkhead._active, 4)
+
+                w1 = asyncio.create_task(xhxupstream._v1_call({
+                    'model': 'sn-kimi-k3-1-pro',
+                    'messages': [{'role': 'user', 'content': '101'}],
+                }))
+                w2 = asyncio.create_task(xhxupstream._v1_call({
+                    'model': 'sn-kimi-k3-1-pro',
+                    'messages': [{'role': 'user', 'content': '102'}],
+                }))
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual(len(bulkhead._waiters), 2)
+                w1_fut = bulkhead._waiters[0]
+                self.assertFalse(w1_fut.done())
+
+                # 让 holder[0] 退出并在 release() 执行的同一 tick（w1 恢复运行前）立刻取消 w1！
+                orig_release = bulkhead.release
+                cancelled_same_tick = False
+
+                def release_then_same_tick_cancel() -> None:
+                    nonlocal cancelled_same_tick
+                    orig_release()
+                    if not cancelled_same_tick and w1_fut.done() and not w1.done():
+                        cancelled_same_tick = True
+                        w1.cancel()
+
+                with mock.patch.object(bulkhead, 'release', side_effect=release_then_same_tick_cancel):
+                    hold_gates[0].set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await w1
+                    self.assertTrue(cancelled_same_tick, '必须在 release() 唤醒 w1_fut 的同一 tick 内触发 w1.cancel()')
+                    # w1 被同 tick 取消后，防漏守卫必须把槽位无缝转交给队列中的 w2！
+                    r_w2 = await asyncio.wait_for(w2, timeout=1.0)
+                    self.assertEqual(r_w2[0], 200)
+
+                for g in hold_gates[1:]:
+                    g.set()
+                await asyncio.gather(*holders)
+                self.assertEqual(bulkhead._active, 0)
+
+            # 阶段 2：100 并发协程高强度风暴（随机 0.001s~0.005s 超时 + release 同 tick 随机 task.cancel()）
+            rng = random.Random(20261209)
+            storm_tasks: list[asyncio.Task] = []
+
+            async def jitter_v1(_token: str, _body: dict):
+                nonlocal active_v1, max_active_v1
+                active_v1 += 1
+                max_active_v1 = max(max_active_v1, active_v1)
+                try:
+                    mode = rng.randint(0, 2)
+                    if mode == 0:
+                        await asyncio.sleep(0)
+                    elif mode == 1:
+                        await asyncio.sleep(rng.uniform(0.0005, 0.004))
+                    else:
+                        fut_tick = loop.create_future()
+                        loop.call_soon(lambda f=fut_tick: None if f.done() else f.set_result(None))
+                        await fut_tick
+                    return 200, COMPLETION_OK
+                finally:
+                    active_v1 -= 1
+
+            orig_release_storm = bulkhead.release
+
+            def storm_release_hook() -> None:
+                orig_release_storm()
+                # 在 release() 刚把槽位交给 waiter fut 的同一 tick 内，以高概率随机取消在途/刚唤醒的 task
+                alive = [t for t in storm_tasks if not t.done()]
+                if alive and rng.random() < 0.45:
+                    rng.choice(alive).cancel()
+
+            with mock.patch.object(xhx, 'chat_v1', jitter_v1), \
+                    mock.patch.object(bulkhead, 'release', side_effect=storm_release_hook):
+                for i in range(100):
+                    config.XHX_MODEL_QUEUE_TIMEOUT = rng.uniform(0.001, 0.005)  # type: ignore[assignment]
+                    t = asyncio.create_task(xhxupstream._v1_call({
+                        'model': 'sn-kimi-k3-1-pro',
+                        'messages': [{'role': 'user', 'content': f'storm-{i}'}],
+                    }))
+                    storm_tasks.append(t)
+                    if i % 4 == 0:
+                        await asyncio.sleep(0)
+                    elif i % 7 == 0:
+                        await asyncio.sleep(0.001)
+                    if rng.random() < 0.25:
+                        alive = [cand for cand in storm_tasks if not cand.done()]
+                        if alive:
+                            rng.choice(alive).cancel()
+
+                results = await asyncio.gather(*storm_tasks, return_exceptions=True)
+
+            self.assertEqual(len(results), 100)
+            self.assertLessEqual(max_active_v1, 4, '任何时刻在途 v1 并发均不得超过 limit=4')
+            self.assertEqual(active_v1, 0)
+            self.assertEqual(bulkhead._active, 0, '100 并发同 tick 取消+超时风暴后 _active 必须精确归零，零槽位泄漏')
+            self.assertFalse(bulkhead.locked())
+            self.assertEqual(xhxaccounts.summary()['in_flight'], 0)
+
+            # 阶段 3：风暴结束后，连续并发发起 4 个正常请求，必须 100% 立即同时拿到全部 4 个槽位并返回 200
+            all_four_in = asyncio.Event()
+            release_four = asyncio.Event()
+            concurrent_after = 0
+
+            async def barrier_v1(_token: str, _body: dict):
+                nonlocal concurrent_after
+                concurrent_after += 1
+                if concurrent_after == 4:
+                    all_four_in.set()
+                await release_four.wait()
+                return 200, COMPLETION_OK
+
+            with mock.patch.object(xhx, 'chat_v1', barrier_v1), \
+                    mock.patch.object(config, 'XHX_MODEL_QUEUE_TIMEOUT', 0.2):
+                t0 = time.monotonic()
+                normal_four = [
+                    asyncio.create_task(xhxupstream._v1_call({
+                        'model': 'sn-kimi-k3-1-pro',
+                        'messages': [{'role': 'user', 'content': f'verify-{i}'}],
+                    }))
+                    for i in range(4)
+                ]
+                await asyncio.wait_for(all_four_in.wait(), timeout=0.5)
+                acquire_elapsed = time.monotonic() - t0
+                self.assertEqual(bulkhead._active, 4)
+                release_four.set()
+                normal_res = await asyncio.gather(*normal_four)
+
+            self.assertLess(acquire_elapsed, 0.2, '4 个槽位无任何泄漏，4 个正常并发请求必须立即同时获锁')
+            self.assertEqual([r[0] for r in normal_res], [200, 200, 200, 200])
+            self.assertEqual(bulkhead._active, 0)
+            self.assertEqual(xhxaccounts.summary()['in_flight'], 0)
+
+        with mock.patch.object(config, 'XHX_MODEL_CONCURRENCY', 'kimi-k3:4'), \
+                mock.patch.object(config, 'XHX_MODEL_QUEUE_TIMEOUT', config.XHX_MODEL_QUEUE_TIMEOUT):
+            asyncio.run(stress_scenario())
+
+    def test_v128_synth_stream_late_account_pick_and_retry_after_commit_backfills_header(self) -> None:
+        # 1) _synth_stream 在 COMMIT_AFTER 提交响应头时尚未选上号（排队阻塞在舱壁中），后续选号后必须回填 x-upstream-account
+        slot_entered = asyncio.Event()
+        release_slot = asyncio.Event()
+
+        async def controlled_v1(token: str, body: dict):
+            tag = body['messages'][0]['content']
+            if tag == 'occupy':
+                slot_entered.set()
+                await release_slot.wait()
+                return 200, COMPLETION_OK
+            if tag == 'retry-after-commit' and token == self.a1['token']:
+                await asyncio.sleep(0.06)
+                return 502, {'error': {'message': 'bad gateway'}}
+            return 200, COMPLETION_OK
+
+        def _joined_sse_content(raw: bytes) -> str:
+            parts: list[str] = []
+            for line in raw.decode('utf-8').splitlines():
+                if line.startswith('data:') and line[5:].strip() != '[DONE]':
+                    obj = json.loads(line[5:].strip())
+                    if obj.get('choices'):
+                        parts.append(obj['choices'][0].get('delta', {}).get('content') or '')
+            return ''.join(parts)
+
+        async def scenario_late_pick_and_retry() -> None:
+            # 1a) 舱壁排队越过 COMMIT_AFTER 后才首次选号
+            holder = asyncio.create_task(xhxupstream._v1_call({
+                'model': 'sn-kimi-k3-1-pro',
+                'messages': [{'role': 'user', 'content': 'occupy'}],
+            }))
+            await slot_entered.wait()
+
+            resp = await xhxupstream._synth_stream({
+                'model': 'sn-kimi-k3-1-pro',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'queued-stream'}],
+            })
+            # 此时 COMMIT_AFTER (0.02s) 已到，但唯一槽位仍被 holder 占着，_v1_call 尚未执行 pick()
+            self.assertIsNone(resp.headers.get(xhxupstream.ACCOUNT_HEADER))
+
+            release_slot.set()
+            await holder
+            body_bytes = await resp.aread()
+            await resp.aclose()
+
+            self.assertEqual(_joined_sse_content(body_bytes), 'hello from v127')
+            picked_account = gateway.upstream_account(resp)
+            self.assertIn(picked_account, {xhxaccounts.label(self.a1), xhxaccounts.label(self.a2)},
+                          '超过 COMMIT_AFTER 后才选上号的合成流也必须把真实账号回填到 resp.headers')
+
+            # 1b) COMMIT_AFTER 前先选了 a1，COMMIT_AFTER 后 a1 报 502 换到 a2 成功 -> 响应头必须同步刷新为最终成功的 a2
+            orig_pick = xhxaccounts.pick
+            pick_order = [self.a1, self.a2]
+
+            def deterministic_pick(tried, *args, **kwargs):
+                for cand in pick_order:
+                    if cand['id'] not in tried:
+                        xhxaccounts._in_flight[cand['id']] = xhxaccounts._in_flight.get(cand['id'], 0) + 1
+                        return cand
+                return orig_pick(tried, *args, **kwargs)
+
+            with mock.patch.object(xhxaccounts, 'pick', side_effect=deterministic_pick):
+                resp_retry = await xhxupstream._synth_stream({
+                    'model': 'sn-kimi-k3-1-pro',
+                    'stream': True,
+                    'messages': [{'role': 'user', 'content': 'retry-after-commit'}],
+                })
+                # COMMIT_AFTER (0.02s) 时刚选在 a1 上（chat_v1 需 0.06s 才报 502）
+                self.assertEqual(gateway.upstream_account(resp_retry), xhxaccounts.label(self.a1))
+                raw_retry = await resp_retry.aread()
+                await resp_retry.aclose()
+                self.assertEqual(_joined_sse_content(raw_retry), 'hello from v127')
+                self.assertEqual(gateway.upstream_account(resp_retry), xhxaccounts.label(self.a2),
+                                 'COMMIT_AFTER 后换号重试成功时，x-upstream-account 必须同步更新为最终账号')
+
+        with mock.patch.object(config, 'XHX_MODEL_CONCURRENCY', 'kimi-k3:1'), \
+                mock.patch.object(config, 'XHX_MODEL_QUEUE_TIMEOUT', 2.0), \
+                mock.patch.object(xhxupstream, 'COMMIT_AFTER', 0.02), \
+                mock.patch.object(xhxupstream, 'HEARTBEAT_EVERY', 0.03), \
+                mock.patch.object(xhx, 'chat_v1', controlled_v1):
+            asyncio.run(scenario_late_pick_and_retry())
+
+        self.assertEqual(xhxaccounts.summary()['in_flight'], 0)
+
 
 class ResponsesAccountAndFastDisconnectTest(_TempEnvTest):
     def setUp(self) -> None:
@@ -472,6 +734,44 @@ class ResponsesAccountAndFastDisconnectTest(_TempEnvTest):
         self.assertEqual(row3['status'], 200)
         self.assertEqual(row3['account'], self.expected_label)
         self.assertEqual(row3['completion_tokens'], 5)
+
+        # 4) 合成流在 COMMIT_AFTER 之后才结束排队选号 -> /v1/responses 与 /v1/chat/completions 落库仍能 100% 记录真实账号
+        real_pick = xhxaccounts.pick
+
+        def delayed_check_pick(*args, **kwargs):
+            return real_pick(*args, **kwargs)
+
+        orig_v1_call = xhxupstream._v1_call
+
+        async def delayed_v1_call(body: dict, track: dict | None = None):
+            await asyncio.sleep(0.05)  # 故意晚于 COMMIT_AFTER(0.02s) 再进入选号
+            return await orig_v1_call(body, track)
+
+        with mock.patch.object(xhxupstream, 'stream_mode', return_value='v1'), \
+                mock.patch.object(xhxupstream, 'COMMIT_AFTER', 0.02), \
+                mock.patch.object(xhxupstream, 'HEARTBEAT_EVERY', 0.03), \
+                mock.patch.object(xhxupstream, '_v1_call', side_effect=delayed_v1_call), \
+                mock.patch.object(xhx, 'chat_v1', mock.AsyncMock(return_value=(200, COMPLETION_OK))), \
+                mock.patch.object(xhxaccounts, 'pick', side_effect=delayed_check_pick):
+            r4 = self.client.post(
+                '/v1/responses',
+                headers={'Authorization': f'Bearer {self.api_key}'},
+                json={'model': 'sn-kimi-k3-1-pro', 'input': 'late-pick-resp', 'stream': True},
+            )
+            self.assertEqual(r4.status_code, 200, r4.text)
+            row4 = db.query_one('SELECT status, account FROM request_logs ORDER BY id DESC LIMIT 1')
+            self.assertEqual(row4['status'], 200)
+            self.assertEqual(row4['account'], self.expected_label)
+
+            r5 = self.client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {self.api_key}'},
+                json={'model': 'sn-kimi-k3-1-pro', 'messages': [{'role': 'user', 'content': 'late-pick-chat'}], 'stream': True},
+            )
+            self.assertEqual(r5.status_code, 200, r5.text)
+            row5 = db.query_one('SELECT status, account FROM request_logs ORDER BY id DESC LIMIT 1')
+            self.assertEqual(row5['status'], 200)
+            self.assertEqual(row5['account'], self.expected_label)
 
     def test_responses_client_disconnect_cancels_upstream_under_1_5s_and_records_499(self) -> None:
         # 使用真实默认 DISCONNECT_POLL_INTERVAL = 1.0s，验证 < 1.5s 秒级止损（不修改轮询间隔常量！）
