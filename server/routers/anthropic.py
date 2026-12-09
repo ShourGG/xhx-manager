@@ -1197,13 +1197,19 @@ async def messages(request: Request):
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
         last_yield_at = time.monotonic()
-
+        # 断连兜底检查按 DISCONNECT_POLL_INTERVAL 节流（v1.2.10）：以前每个 chunk 都调一次
+        # `request.is_disconnected()`。流式阶段 Starlette 的 listen_for_disconnect 已经会在
+        # 断连时取消本生成器，这里只保留低频兜底，不再逐块付 receive 开销。
+        last_disc_check_at = time.monotonic()
         try:
             async for chunk in resp.aiter_bytes():
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    abort = True
-                    break
+                now_mono = time.monotonic()
+                if now_mono - last_disc_check_at >= gateway.DISCONNECT_POLL_INTERVAL:
+                    last_disc_check_at = now_mono
+                    if await request.is_disconnected():
+                        error_text = 'client disconnected'
+                        abort = True
+                        break
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，

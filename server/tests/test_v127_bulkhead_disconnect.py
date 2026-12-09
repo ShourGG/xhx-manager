@@ -90,7 +90,7 @@ class _TempEnvTest(unittest.TestCase):
 
 class ConfigDefaultsAndV2InFlightTest(_TempEnvTest):
     def test_version_and_browser_user_agent_defaults(self) -> None:
-        self.assertEqual(config.APP_VERSION, '1.2.9')
+        self.assertEqual(config.APP_VERSION, '1.2.10')
         self.assertEqual(
             config.XHX_USER_AGENT,
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -774,7 +774,12 @@ class ResponsesAccountAndFastDisconnectTest(_TempEnvTest):
             self.assertEqual(row5['account'], self.expected_label)
 
     def test_responses_client_disconnect_cancels_upstream_under_1_5s_and_records_499(self) -> None:
-        # 使用真实默认 DISCONNECT_POLL_INTERVAL = 1.0s，验证 < 1.5s 秒级止损（不修改轮询间隔常量！）
+        # v1.2.10：默认轮询间隔改为可配置 XHX_DISCONNECT_POLL_INTERVAL（默认 5.0s）。这里用配置 patch
+        # 回 1.0s（不动 is_disconnected 的语义），继续铉住「间隔 + 少量时间内止损」的 < 1.5s 断言。
+        self.assertEqual(config.XHX_DISCONNECT_POLL_INTERVAL, 5.0)
+        poll_patch = mock.patch.object(gateway, 'DISCONNECT_POLL_INTERVAL', 1.0)
+        poll_patch.start()
+        self.addCleanup(poll_patch.stop)
         self.assertEqual(gateway.DISCONNECT_POLL_INTERVAL, 1.0)
 
         # 场景 A：流式请求在 COMMIT_AFTER(45s) 等待上游响应头期间，客户端断连 -> ~1.0s (<1.5s) 取消并记 499

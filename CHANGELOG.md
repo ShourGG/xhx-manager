@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.2.10（2026-12-10）
+
+### 断连轮询降耗：晚高峰单核 CPU 打满、首字延迟 75~140s 的根因修复
+- **`BaseHTTPMiddleware` 全部改写为纯 ASGI 中间件**：`@app.middleware('http')` 的 `cache_headers`（缓存头 / 安全头 / 会话续期）与 `limit_api_body`（`/api/*` Content-Length 413）分别改写为 `SecurityHeadersMiddleware`、`ApiContentLengthLimitMiddleware`，注册位置与行为逐项不变。此前每次 `request.is_disconnected()` 都要穿过两层 `BaseHTTPMiddleware.receive_or_disconnect`，各新建一个 anyio `TaskGroup` + 2 个任务 + `CancelScope`（线上 py-spy 实测占主线程 49.3%）；改写后单次调用 361µs → 53µs、TaskGroup 新建 2 → 0，同时每个请求不再被转成内存流二次转发。
+- **去掉 `DisconnectAwareByteReader` 逐 chunk 断连检查**：流式阶段 Starlette `StreamingResponse` 自带 `listen_for_disconnect`，客户端一断就取消生成器，由 v1.2.9 的 `shield_cancel` 清理链路回收上游；逐块再查一次纯属冗余（占主线程 15.5%）。`/v1/messages` 的逐块检查同步改为按间隔节流。
+- **新增 `XHX_DISCONNECT_POLL_INTERVAL`（默认 5.0s，原硬编码 1.0s）**：`await_with_disconnect`（响应头前）与 `DisconnectAwareByteReader`（流式静默期）共用。断连止损 / 499 记账语义不变：流式断连仍由 `listen_for_disconnect` 秒级发现，非流式在「间隔 + 少量时间」内取消上游并记 `499 client disconnected`。
+- 纯 ASGI 后 `StaticGzipMiddleware` 的 `minimum_size` 对非流式小响应恢复生效（如 `/_next/static/*` 的 404 JSON 不再被压缩）。
+
 ## v1.2.9（2026-12-09）
 
 ### 根治客户端断连 `anyio` 取消作用域截断引发的 `httpx` 连接池 `ACTIVE` 泄漏死锁

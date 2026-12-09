@@ -937,7 +937,14 @@ def _scan_sse(pending: str, usage: dict,
 # 超过就只保留尾部（见响应循环里的注释）。
 _FIRST_FRAME_BUF_MAX = 1 << 20
 # 等待上游响应头或下一块流数据超过该阈值后，按该间隔（秒）轮询客户端是否已断连。
-DISCONNECT_POLL_INTERVAL = 1.0
+#
+# v1.2.10：由 1.0s 改为可配置 `XHX_DISCONNECT_POLL_INTERVAL`（默认 5.0s）。线上 700 并发时
+# 每条在途流每秒一次 `is_disconnected()`（当时还要穿过两层 BaseHTTPMiddleware 各建一个
+# TaskGroup）吃掉了主线程近一半 CPU。流式阶段 Starlette `StreamingResponse` 自己的
+# `listen_for_disconnect` 会在客户端断开时直接取消生成器（v1.2.9 的 shield_cancel
+# 清理路径负责回收），这里的轮询只是「响应头前 / 静默期」的兜底。
+# 模块级变量在调用时读取，单测可直接 patch。
+DISCONNECT_POLL_INTERVAL = config.XHX_DISCONNECT_POLL_INTERVAL
 
 
 class ClientDisconnectedError(Exception):
@@ -969,7 +976,7 @@ async def is_client_disconnected(request: object) -> bool:
 
 async def await_with_disconnect(coro, request: object,
                                 *, interval: float | None = None):
-    """等待上游协程完成；仅当等待超过 interval（默认 1.0s）后每 interval 检查一次客户端断连。"""
+    """等待上游协程完成；仅当等待超过 interval（默认 DISCONNECT_POLL_INTERVAL）后每 interval 检查一次客户端断连。"""
     poll = DISCONNECT_POLL_INTERVAL if interval is None else max(0.01, float(interval))
     task = config.spawn_detached_task(coro)
     handed_off = False
@@ -1000,7 +1007,13 @@ async def await_with_disconnect(coro, request: object,
 
 
 class DisconnectAwareByteReader:
-    """包装 resp.aiter_bytes()：静默等待下一块超过 poll 秒时每 poll 秒检查客户端断连。"""
+    """包装 resp.aiter_bytes()：静默等待下一块超过 poll 秒时每 poll 秒检查客户端断连。
+
+    持续出 chunk 时**不**检查（v1.2.10 去掉了逐块检查）：那时 Starlette 的
+    `listen_for_disconnect` 已经在监听 receive 通道，客户端一断就取消整个流式任务，
+    生成器走 CancelledError 分支记 `client disconnected`；逐块再查一次纯属重复开销
+    （线上 py-spy 占主线程 15.5%）。
+    """
 
     def __init__(self, resp: object, request: object,
                  *, interval: float | None = None) -> None:
@@ -1050,12 +1063,7 @@ class DisconnectAwareByteReader:
                 continue
             t = self._next_task
             self._next_task = None
-            chunk = t.result()
-            if await is_client_disconnected(self._request):
-                self.client_disconnected = True
-                await self.aclose()
-                raise StopAsyncIteration
-            return chunk
+            return t.result()
 
 
 def _has_data_frame(text: str) -> bool:
