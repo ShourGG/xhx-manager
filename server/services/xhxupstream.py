@@ -26,10 +26,12 @@ office 的信封流在这里翻译成标准 OpenAI 流 / 补全。
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
 import uuid
+import weakref
 from typing import Any, AsyncIterator
 
 import httpx
@@ -179,27 +181,46 @@ def _upstream_error(status: int, payload: Any) -> dict:
 
 
 class _GenStream(httpx.AsyncByteStream):
-    """把异步生成器包成 httpx 的响应体；aclose 会关掉生成器（触发其 finally）。"""
+    """把异步生成器包成 httpx 的响应体；aclose 会关掉生成器并执行幂等的 on_close 钩子。"""
 
-    def __init__(self, agen: AsyncIterator[bytes]) -> None:
+    def __init__(self, agen: AsyncIterator[bytes], on_close=None) -> None:
         self._agen = agen
+        self._on_close = on_close
+        self._closed = False
+
+    async def _run_on_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._on_close is not None:
+            res = self._on_close()
+            if inspect.isawaitable(res):
+                await res
 
     async def __aiter__(self):  # noqa: ANN204
-        async for chunk in self._agen:
-            yield chunk
+        try:
+            async for chunk in self._agen:
+                yield chunk
+        finally:
+            await self._run_on_close()
 
     async def aclose(self) -> None:
         try:
-            await self._agen.aclose()  # type: ignore[attr-defined]
+            aclose_fn = getattr(self._agen, 'aclose', None)
+            if aclose_fn is not None:
+                await aclose_fn()
         except RuntimeError:
             pass
+        finally:
+            await self._run_on_close()
 
 
-def _sse_response(agen: AsyncIterator[bytes], account: str = '') -> httpx.Response:
+def _sse_response(agen: AsyncIterator[bytes], account: str = '',
+                  *, on_close=None) -> httpx.Response:
     hdrs = [('content-type', 'text/event-stream; charset=utf-8'), ('cache-control', 'no-cache')]
     if account:
         hdrs.append((ACCOUNT_HEADER, _header_safe(account)))
-    return httpx.Response(200, headers=hdrs, stream=_GenStream(agen))
+    return httpx.Response(200, headers=hdrs, stream=_GenStream(agen, on_close=on_close))
 
 
 def _frame(obj: Any) -> bytes:
@@ -244,7 +265,54 @@ async def _rescue_v1_climb(body: dict, token: str, label: str,
     return 'exhausted', last_st, last_pl, label
 
 
-# ── v1 非流式（带事前记忆直出 + 换号重试）────────────────────────────
+# ── v1 模型级并发舱壁 + 非流式调用（带事前记忆直出 + 换号重试）──────
+
+_MODEL_BULKHEADS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    tuple[str, tuple[tuple[str, int], ...], dict[int, asyncio.Semaphore]],
+] = weakref.WeakKeyDictionary()
+
+
+def _parse_model_concurrency(raw: str) -> tuple[tuple[str, int], ...]:
+    rules: list[tuple[str, int]] = []
+    for item in (raw or '').split(','):
+        item = item.strip()
+        if not item or ':' not in item:
+            continue
+        pat, lim_str = item.rsplit(':', 1)
+        pat_l = pat.strip().lower()
+        if not pat_l:
+            continue
+        try:
+            lim = int(lim_str.strip())
+        except ValueError:
+            continue
+        if lim > 0:
+            rules.append((pat_l, lim))
+    return tuple(rules)
+
+
+def _get_model_v1_semaphore(model: str) -> asyncio.Semaphore | None:
+    """按当前事件循环与 XHX_MODEL_CONCURRENCY 获取匹配的模型级 v1 舱壁信号量。"""
+    raw = str(getattr(config, 'XHX_MODEL_CONCURRENCY', '') or '').strip()
+    if not raw or not model:
+        return None
+    model_l = model.strip().lower()
+    if not model_l:
+        return None
+    loop = asyncio.get_running_loop()
+    entry = _MODEL_BULKHEADS.get(loop)
+    if entry is None or entry[0] != raw:
+        rules = _parse_model_concurrency(raw)
+        sems = {idx: asyncio.Semaphore(lim) for idx, (_pat, lim) in enumerate(rules)}
+        entry = (raw, rules, sems)
+        _MODEL_BULKHEADS[loop] = entry
+    _, rules, sems = entry
+    for idx, (pat_l, _lim) in enumerate(rules):
+        if pat_l in model_l:
+            return sems[idx]
+    return None
+
 
 def _has_history(body: dict) -> bool:
     """是否为多轮对话续轮（含历史 assistant / tool 消息）：续轮优先复用同一账号以命中上游 KV 缓存。"""
@@ -259,85 +327,110 @@ async def _v1_call(body: dict, track: dict | None = None) -> tuple[int, Any, str
     model = str(body.get('model') or '')
     if xhxaccounts.model_unavailable_everywhere(model):
         return 404, _model_missing(model), ''
-    hit = rescue.lookup_for_body(body)
-    send_body = rescue.apply_steps(body, hit[1]) if hit else body
-    invalidated = False
-    sticky_key = rescue.conv_key_of(body)
-    prefer_sticky = _has_history(body)
 
-    tried: set[int] = set()
-    last: tuple[int, Any, str] = (
-        503, _oai_error(503, '没有可用的上游账号（全部停用 / 失效 / 冷却中）',
-                        'no_available_account'), '')
-    for _ in range(config.XHX_MAX_ATTEMPTS):
-        acct = xhxaccounts.pick(tried, model, sticky_key=sticky_key, prefer_sticky=prefer_sticky)
-        if acct is None:
-            break
-        tried.add(acct['id'])
-        label = xhxaccounts.label(acct)
-        if track is not None:
-            track['label'] = label
+    sem = _get_model_v1_semaphore(model)
+    acquired = False
+    if sem is not None:
+        raw_q_timeout = getattr(config, 'XHX_MODEL_QUEUE_TIMEOUT', 120)
+        q_timeout = max(0.001, float(120 if raw_q_timeout is None else raw_q_timeout))
         try:
-            status, payload = await xhx.chat_v1(acct['token'], send_body)
-            if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
-                if hit is not None:
-                    rescue.touch(hit[0])
-                    logger.info('content rescue: v1 replaying confirmed steps=%s', hit[1])
-                return 200, _clean_completion(payload), label
-            if status == 200:
-                status = 502
+            await asyncio.wait_for(sem.acquire(), timeout=q_timeout)
+            acquired = True
+        except (asyncio.TimeoutError, TimeoutError):
+            return (
+                429,
+                _oai_error(
+                    429,
+                    f'模型 {model} 当前排队请求过多，请稍后重试',
+                    'rate_limit_exceeded',
+                    'rate_limit_error',
+                ),
+                '',
+            )
 
-            if hit is not None and _is_sensitive(payload, status):
-                rescue.forget(hit[0])
-                logger.warning('content rescue: v1 记忆失效（steps=%s），作废并回试原文', hit[1])
-                hit = None
-                send_body = body
-                invalidated = True
-                status, payload = await xhx.chat_v1(acct['token'], body)
+    try:
+        hit = rescue.lookup_for_body(body)
+        send_body = rescue.apply_steps(body, hit[1]) if hit else body
+        invalidated = False
+        sticky_key = rescue.conv_key_of(body)
+        prefer_sticky = _has_history(body)
+
+        tried: set[int] = set()
+        last: tuple[int, Any, str] = (
+            503, _oai_error(503, '没有可用的上游账号（全部停用 / 失效 / 冷却中）',
+                            'no_available_account'), '')
+        for _ in range(config.XHX_MAX_ATTEMPTS):
+            acct = xhxaccounts.pick(tried, model, sticky_key=sticky_key, prefer_sticky=prefer_sticky)
+            if acct is None:
+                break
+            tried.add(acct['id'])
+            label = xhxaccounts.label(acct)
+            if track is not None:
+                track['label'] = label
+            try:
+                status, payload = await xhx.chat_v1(acct['token'], send_body)
                 if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
+                    if hit is not None:
+                        rescue.touch(hit[0])
+                        logger.info('content rescue: v1 replaying confirmed steps=%s', hit[1])
                     return 200, _clean_completion(payload), label
                 if status == 200:
                     status = 502
 
-            if _is_sensitive(payload, status):
-                if track is not None:
-                    track['rescuing'] = '1'
-                outcome, r_st, r_pl, r_lab = await _rescue_v1_climb(
-                    body, acct['token'], label, xhx.error_message(status, payload),
-                    allow_learn=not invalidated)
-                if outcome == 'ok':
-                    return 200, r_pl, r_lab
-                if outcome == 'non_block' and r_pl is not None:
-                    if r_st == 502 and isinstance(r_pl, dict) and 'error' in r_pl:
-                        return 502, r_pl, r_lab
-                    status, payload = r_st, r_pl
-                else:
-                    return status, _upstream_error(status, payload), label
-        except Exception as exc:  # noqa: BLE001
-            err_payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
-            last = (502, err_payload, label)
-            if (isinstance(exc, httpx.TransportError)
-                    and not isinstance(exc, httpx.ReadTimeout)
-                    and len(tried) < 3):
-                logger.warning('llm/v1 传输波动（%s），换账号重试（第 %d 次）', err_text(exc), len(tried))
-                continue
-            return 502, err_payload, label
-        finally:
-            xhxaccounts.release(acct['id'])
+                if hit is not None and _is_sensitive(payload, status):
+                    rescue.forget(hit[0])
+                    logger.warning('content rescue: v1 记忆失效（steps=%s），作废并回试原文', hit[1])
+                    hit = None
+                    send_body = body
+                    invalidated = True
+                    status, payload = await xhx.chat_v1(acct['token'], body)
+                    if status == 200 and isinstance(payload, dict) and isinstance(payload.get('choices'), list):
+                        return 200, _clean_completion(payload), label
+                    if status == 200:
+                        status = 502
 
-        kind = xhx.classify_failure(status, payload)
-        last = (status, _upstream_error(status, payload), label)
-        if kind in ('auth', 'rate', 'quota'):
-            xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
-            continue
-        if kind == 'model':
-            xhxaccounts.block_model(acct['id'], model)
-            continue
-        if status in (502, 503, 504) and len(tried) < 3:
-            logger.warning('llm/v1 上游瞬时 %d（%s），换账号重试（第 %d 次）', status, label, len(tried))
-            continue
-        break
-    return last
+                if _is_sensitive(payload, status):
+                    if track is not None:
+                        track['rescuing'] = '1'
+                    outcome, r_st, r_pl, r_lab = await _rescue_v1_climb(
+                        body, acct['token'], label, xhx.error_message(status, payload),
+                        allow_learn=not invalidated)
+                    if outcome == 'ok':
+                        return 200, r_pl, r_lab
+                    if outcome == 'non_block' and r_pl is not None:
+                        if r_st == 502 and isinstance(r_pl, dict) and 'error' in r_pl:
+                            return 502, r_pl, r_lab
+                        status, payload = r_st, r_pl
+                    else:
+                        return status, _upstream_error(status, payload), label
+            except Exception as exc:  # noqa: BLE001
+                err_payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
+                last = (502, err_payload, label)
+                if (isinstance(exc, httpx.TransportError)
+                        and not isinstance(exc, httpx.ReadTimeout)
+                        and len(tried) < 3):
+                    logger.warning('llm/v1 传输波动（%s），换账号重试（第 %d 次）', err_text(exc), len(tried))
+                    continue
+                return 502, err_payload, label
+            finally:
+                xhxaccounts.release(acct['id'])
+
+            kind = xhx.classify_failure(status, payload)
+            last = (status, _upstream_error(status, payload), label)
+            if kind in ('auth', 'rate', 'quota'):
+                xhxaccounts.mark_failure(acct['id'], kind, xhx.error_message(status, payload))
+                continue
+            if kind == 'model':
+                xhxaccounts.block_model(acct['id'], model)
+                continue
+            if status in (502, 503, 504) and len(tried) < 3:
+                logger.warning('llm/v1 上游瞬时 %d（%s），换账号重试（第 %d 次）', status, label, len(tried))
+                continue
+            break
+        return last
+    finally:
+        if acquired and sem is not None:
+            sem.release()
 
 
 def _model_missing(model: str) -> dict:
@@ -433,9 +526,18 @@ async def _synth_stream(body: dict) -> httpx.Response:
     include_usage = isinstance(opts, dict) and opts.get('include_usage') is True
     track: dict[str, str] = {}
     task = asyncio.create_task(_v1_call(body, track))
-    done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
-    if not done and track.get('rescuing'):
-        done, _pending = await asyncio.wait({task}, timeout=20.0)
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=COMMIT_AFTER)
+        if not done and track.get('rescuing'):
+            done, _pending = await asyncio.wait({task}, timeout=20.0)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (BaseException, asyncio.CancelledError):
+                pass
+        raise
     if done:
         status, payload, label = task.result()
         if status != 200:
@@ -445,6 +547,19 @@ async def _synth_stream(body: dict) -> httpx.Response:
     # 还没结束：先回 200 + 心跳，结果出来再分批平滑切片发出
     cid = f'chatcmpl-{uuid.uuid4().hex[:24]}'
     created = int(time.time())
+    cleaned = False
+
+    async def cleanup() -> None:
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (BaseException, asyncio.CancelledError):
+                pass
 
     def beat(delta: dict) -> bytes:
         return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
@@ -467,10 +582,9 @@ async def _synth_stream(body: dict) -> httpx.Response:
             async for frame in _paced_iter(synth_frames(payload, model, include_usage, with_role=False)):
                 yield frame
         finally:
-            if not task.done():
-                task.cancel()
+            await cleanup()
 
-    return _sse_response(gen(), track.get('label', ''))
+    return _sse_response(gen(), track.get('label', ''), on_close=cleanup)
 
 
 async def _iter(frames: list[bytes]):
@@ -502,7 +616,19 @@ async def _paced_iter(frames: list[bytes]):
 
 def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
                  *, on_clean_finish=None) -> httpx.Response:
-    async def gen(resp=resp, account_id=account_id):
+    cleaned = False
+
+    async def cleanup() -> None:
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
+        try:
+            await resp.aclose()
+        finally:
+            xhxaccounts.release(account_id)
+
+    async def gen():
         clean = False
         aiter = resp.aiter_raw()
         next_task: asyncio.Task | None = None
@@ -534,15 +660,14 @@ def _wrap_v2_sse(resp: httpx.Response, account_id: int, label: str,
                     await next_task
                 except (BaseException, asyncio.CancelledError):
                     pass
-            await resp.aclose()
-            xhxaccounts.release(account_id)
+            await cleanup()
             if clean and on_clean_finish is not None:
                 try:
                     on_clean_finish()
                 except Exception:  # noqa: BLE001
                     pass
 
-    return _sse_response(gen(), label)
+    return _sse_response(gen(), label, on_close=cleanup)
 
 
 async def _read_v2_error(resp: httpx.Response) -> tuple[int, Any]:
@@ -569,7 +694,7 @@ async def _v2_stream(body: dict, *, fallback: bool) -> httpx.Response:
     tried: set[int] = set()
     last: tuple[int, Any, str] = (503, _oai_error(503, '没有可用的上游账号', 'no_available_account'), '')
     v2_budget = max(config.XHX_MAX_ATTEMPTS, getattr(config, 'XHX_V2_MAX_ATTEMPTS', 8))
-    v2_in_flight = getattr(config, 'XHX_V2_MAX_IN_FLIGHT', 2)
+    v2_in_flight = getattr(config, 'XHX_V2_MAX_IN_FLIGHT', 1)
     for _ in range(v2_budget):
         acct = xhxaccounts.pick(tried, model, skip_v2_blocked=True,
                                 sticky_key=sticky_key, prefer_sticky=prefer_sticky,
@@ -582,82 +707,85 @@ async def _v2_stream(body: dict, *, fallback: bool) -> httpx.Response:
         tried.add(acct['id'])
         account_id = acct['id']
         label = xhxaccounts.label(acct)
+        handed_off = False
         try:
-            resp = await xhx.chat_v2_open(acct['token'], send_body)
-        except Exception as exc:  # noqa: BLE001
-            xhxaccounts.release(account_id)
-            last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
-            if isinstance(exc, httpx.TransportError) and len(tried) < 2:
-                logger.warning('llm/v2 传输波动（%s），换连接重试一次', err_text(exc))
-                continue
-            logger.warning('llm/v2 请求失败（%s）%s', err_text(exc), '，降级为 v1 合成流' if fallback else '')
-            break
-
-        ctype = (resp.headers.get('content-type') or '').lower()
-        if resp.status_code == 200 and 'event-stream' in ctype:
-            if hit is not None:
-                rescue.touch(hit[0])
-                logger.info('content rescue: v2 replaying confirmed steps=%s', hit[1])
-            return _wrap_v2_sse(resp, account_id, label)
-
-        status, payload = await _read_v2_error(resp)
-
-        if hit is not None and _is_sensitive(payload, status):
-            rescue.forget(hit[0])
-            logger.warning('content rescue: v2 记忆失效（steps=%s），作废并回试原文', hit[1])
-            hit = None
-            send_body = body
-            invalidated = True
             try:
-                resp0 = await xhx.chat_v2_open(acct['token'], body)
+                resp = await xhx.chat_v2_open(acct['token'], send_body)
             except Exception as exc:  # noqa: BLE001
-                xhxaccounts.release(account_id)
                 last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
-                break
-            if resp0.status_code == 200 and 'event-stream' in (resp0.headers.get('content-type') or '').lower():
-                return _wrap_v2_sse(resp0, account_id, label)
-            status, payload = await _read_v2_error(resp0)
-
-        if _is_sensitive(payload, status) and rescue.can_rescue(body):
-            rescue.note_block(body, xhx.error_message(status, payload))
-            attempts = 0
-            aborted_for_channel = False
-            for step in range(1, rescue.STAGE_MAX + 1):
-                if attempts >= rescue.BUDGET:
-                    break
-                cand = rescue.apply_step(body, step)
-                if cand is None:
+                if isinstance(exc, httpx.TransportError) and len(tried) < 2:
+                    logger.warning('llm/v2 传输波动（%s），换连接重试一次', err_text(exc))
                     continue
-                attempts += 1
-                try:
-                    r_step = await xhx.chat_v2_open(acct['token'], cand)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning('content rescue: v2 step=%d 请求失败（%s）', step, err_text(exc))
-                    status = 502
-                    payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
-                    aborted_for_channel = True
-                    break
-                if r_step.status_code == 200 and 'event-stream' in (r_step.headers.get('content-type') or '').lower():
-                    learned_step = step
-                    can_learn = (not invalidated) and (learned_step <= 7)
-                    logger.info('content rescue: v2 rescued at step=%d', learned_step)
-                    return _wrap_v2_sse(
-                        r_step, account_id, label,
-                        on_clean_finish=(lambda s=learned_step: rescue.remember_for_body(body, [s])) if can_learn else None,
-                    )
-                st_s, pl_s = await _read_v2_error(r_step)
-                if not _is_sensitive(pl_s, st_s):
-                    status, payload = st_s, pl_s
-                    aborted_for_channel = True
-                    break
-                status, payload = st_s, pl_s
-            if not aborted_for_channel:
-                xhxaccounts.release(account_id)
-                rescue.note_exhausted()
-                logger.warning('content rescue: v2 阶梯耗尽，回原始错误')
-                return _json_response(status, _upstream_error(status, payload), label)
+                logger.warning('llm/v2 请求失败（%s）%s', err_text(exc), '，降级为 v1 合成流' if fallback else '')
+                break
 
-        xhxaccounts.release(account_id)
+            ctype = (resp.headers.get('content-type') or '').lower()
+            if resp.status_code == 200 and 'event-stream' in ctype:
+                if hit is not None:
+                    rescue.touch(hit[0])
+                    logger.info('content rescue: v2 replaying confirmed steps=%s', hit[1])
+                handed_off = True
+                return _wrap_v2_sse(resp, account_id, label)
+
+            status, payload = await _read_v2_error(resp)
+
+            if hit is not None and _is_sensitive(payload, status):
+                rescue.forget(hit[0])
+                logger.warning('content rescue: v2 记忆失效（steps=%s），作废并回试原文', hit[1])
+                hit = None
+                send_body = body
+                invalidated = True
+                try:
+                    resp0 = await xhx.chat_v2_open(acct['token'], body)
+                except Exception as exc:  # noqa: BLE001
+                    last = (502, _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable'), label)
+                    break
+                if resp0.status_code == 200 and 'event-stream' in (resp0.headers.get('content-type') or '').lower():
+                    handed_off = True
+                    return _wrap_v2_sse(resp0, account_id, label)
+                status, payload = await _read_v2_error(resp0)
+
+            if _is_sensitive(payload, status) and rescue.can_rescue(body):
+                rescue.note_block(body, xhx.error_message(status, payload))
+                attempts = 0
+                aborted_for_channel = False
+                for step in range(1, rescue.STAGE_MAX + 1):
+                    if attempts >= rescue.BUDGET:
+                        break
+                    cand = rescue.apply_step(body, step)
+                    if cand is None:
+                        continue
+                    attempts += 1
+                    try:
+                        r_step = await xhx.chat_v2_open(acct['token'], cand)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning('content rescue: v2 step=%d 请求失败（%s）', step, err_text(exc))
+                        status = 502
+                        payload = _oai_error(502, f'上游不可达：{err_text(exc)}', 'upstream_unavailable')
+                        aborted_for_channel = True
+                        break
+                    if r_step.status_code == 200 and 'event-stream' in (r_step.headers.get('content-type') or '').lower():
+                        learned_step = step
+                        can_learn = (not invalidated) and (learned_step <= 7)
+                        logger.info('content rescue: v2 rescued at step=%d', learned_step)
+                        handed_off = True
+                        return _wrap_v2_sse(
+                            r_step, account_id, label,
+                            on_clean_finish=(lambda s=learned_step: rescue.remember_for_body(body, [s])) if can_learn else None,
+                        )
+                    st_s, pl_s = await _read_v2_error(r_step)
+                    if not _is_sensitive(pl_s, st_s):
+                        status, payload = st_s, pl_s
+                        aborted_for_channel = True
+                        break
+                    status, payload = st_s, pl_s
+                if not aborted_for_channel:
+                    rescue.note_exhausted()
+                    logger.warning('content rescue: v2 阶梯耗尽，回原始错误')
+                    return _json_response(status, _upstream_error(status, payload), label)
+        finally:
+            if not handed_off:
+                xhxaccounts.release(account_id)
         v2_ttl = xhx.v2_restriction_ttl(status, payload)
         if v2_ttl > 0:
             xhxaccounts.block_v2(acct['uid'], ttl=v2_ttl)
@@ -756,50 +884,64 @@ async def _office(body: dict) -> httpx.Response:
             break
         tried.add(acct['id'])
         label = xhxaccounts.label(acct)
+        account_id = acct['id']
         try:
             resp = await xhx.office_open(acct['token'], body)
         except Exception as exc:  # noqa: BLE001
-            xhxaccounts.release(acct['id'])
+            xhxaccounts.release(account_id)
             return _json_response(502, _oai_error(502, f'上游不可达：{err_text(exc)}',
                                                   'upstream_unavailable'), label)
+        except BaseException:
+            xhxaccounts.release(account_id)
+            raise
         ctype = (resp.headers.get('content-type') or '').lower()
         if resp.status_code == 200 and 'event-stream' in ctype:
-            account_id = acct['id']
             cid = f'chatcmpl-{uuid.uuid4().hex[:24]}'
             created = int(time.time())
 
-            def chunk(delta: dict, finish: str | None = None) -> bytes:
-                return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
-                               'model': model,
-                               'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})
-
-            async def frames(resp=resp, account_id=account_id):
-                finished = False
-                usage = None
-                try:
-                    yield chunk({'role': 'assistant', 'content': ''})
-                    async for ev in _office_events(resp):
-                        if 'error' in ev:
-                            yield _frame(_oai_error(502, ev['error'], 'upstream_error'))
-                            break
-                        if 'delta' in ev:
-                            yield chunk({'content': ev['delta']})
-                        if 'finish' in ev:
-                            finished = True
-                            usage = ev.get('usage')
-                            yield chunk({}, ev['finish'])
-                    if not finished:
-                        yield chunk({}, 'stop')
-                    if include_usage and usage:
-                        yield _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
-                                      'model': model, 'choices': [], 'usage': usage})
-                    yield DONE
-                finally:
-                    await resp.aclose()
-                    xhxaccounts.release(account_id)
-
             if stream:
-                return _sse_response(frames(), label)
+                cleaned = False
+
+                async def cleanup(resp=resp, account_id=account_id) -> None:
+                    nonlocal cleaned
+                    if cleaned:
+                        return
+                    cleaned = True
+                    try:
+                        await resp.aclose()
+                    finally:
+                        xhxaccounts.release(account_id)
+
+                def chunk(delta: dict, finish: str | None = None) -> bytes:
+                    return _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                                   'model': model,
+                                   'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})
+
+                async def frames(resp=resp):
+                    finished = False
+                    usage = None
+                    try:
+                        yield chunk({'role': 'assistant', 'content': ''})
+                        async for ev in _office_events(resp):
+                            if 'error' in ev:
+                                yield _frame(_oai_error(502, ev['error'], 'upstream_error'))
+                                break
+                            if 'delta' in ev:
+                                yield chunk({'content': ev['delta']})
+                            if 'finish' in ev:
+                                finished = True
+                                usage = ev.get('usage')
+                                yield chunk({}, ev['finish'])
+                        if not finished:
+                            yield chunk({}, 'stop')
+                        if include_usage and usage:
+                            yield _frame({'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                                          'model': model, 'choices': [], 'usage': usage})
+                        yield DONE
+                    finally:
+                        await cleanup()
+
+                return _sse_response(frames(), label, on_close=cleanup)
             # 非流式：office 只有流，在这里把整段收齐再拼成一个补全
             text: list[str] = []
             finish = 'stop'

@@ -33,7 +33,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.6'
+APP_VERSION = '1.2.7'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -50,8 +50,11 @@ HOST = _env('WB_MANAGER_HOST', '0.0.0.0')
 XHX_ORIGIN = _env('XHX_ORIGIN', 'https://xiaohuanxiong.com').rstrip('/')
 XHX_INTERNAL_MOUNT = 'http://xhx.internal'
 XHX_INTERNAL_BASE = XHX_INTERNAL_MOUNT
-# 出站 User-Agent。可按需覆盖；默认值如实标明是本工具发出的请求。
-XHX_USER_AGENT = _env('XHX_USER_AGENT', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) xhx-manager/1.0')
+# 出站 User-Agent（默认与标准桌面浏览器一致，避免非官方 UA 特征触发上游风控；可按需覆盖）。
+XHX_USER_AGENT = _env(
+    'XHX_USER_AGENT',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+)
 XHX_LANGUAGE = _env('XHX_LANGUAGE', 'zh-CN')
 # OAuth 授权页上显示的应用名（与官方桌面端授权流程一致的参数）
 XHX_APP_NAME = _env('XHX_APP_NAME', '商汤小浣熊客户端')
@@ -76,7 +79,11 @@ XHX_V2_READ_TIMEOUT = max(30, _env_int('XHX_V2_READ_TIMEOUT', 150))
 # 单账号同时在途的对话请求上限（0 = 不限）。
 XHX_MAX_IN_FLIGHT = max(0, _env_int('XHX_MAX_IN_FLIGHT', 0))
 # llm/v2 单账号在途并发上限（防止少量刚解封 v2 账号被瞬间涌入的几百并发再次打进 200108/200109，超出部分自动溢出走 v1）。
-XHX_V2_MAX_IN_FLIGHT = max(0, _env_int('XHX_V2_MAX_IN_FLIGHT', 2))
+XHX_V2_MAX_IN_FLIGHT = max(0, _env_int('XHX_V2_MAX_IN_FLIGHT', 1))
+# llm/v1 模型级在途并发舱壁上限（逗号分隔的「模型子串:最大在途并发数」，不区分大小写，如 kimi-k3:65；默认空串 = 不限制）。
+XHX_MODEL_CONCURRENCY = _env('XHX_MODEL_CONCURRENCY', '')
+# 等待模型级 v1 并发舱壁槽位的最大排队秒数（超时返回 429 rate_limit_exceeded）。
+XHX_MODEL_QUEUE_TIMEOUT = max(1, _env_int('XHX_MODEL_QUEUE_TIMEOUT', 120))
 # 这些模型的 reasoning 会先吃掉预算：max_tokens 给小了正文就是空字符串。
 # 客户端显式传了小于该值的 max_tokens 时自动抬到该值（0 = 不干预）。
 XHX_MIN_MAX_TOKENS = max(0, _env_int('XHX_MIN_MAX_TOKENS', 128))

@@ -33,6 +33,7 @@ Harness 的 `openai-responses` 协议、部分 OpenAI 官方 SDK 用法）只发
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -1787,8 +1788,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     if not stream:
         try:
             async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
-                resp = await client.post(url, json=payload,
-                                         headers=up_headers)
+                resp = await gateway.await_with_disconnect(
+                    client.post(url, json=payload, headers=up_headers), request)
             latency = int((time.time() - started) * 1000)
             usage: dict = {}
             try:
@@ -1802,7 +1803,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort,
+                usage=usage, effort=effort, account=gateway.upstream_account(resp),
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
@@ -1846,6 +1847,22 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 to_responses_object(data, model, resp_id, custom_tool_names, bridge,
                                     body.get('parallel_tool_calls'))
             )
+        except gateway.ClientDisconnectedError:
+            latency = int((time.time() - started) * 1000)
+            gateway._record(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
+                            'client disconnected', False, effort=effort, account_expected=False)
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path='/v1/responses', protocol='responses', status=499,
+                latency_ms=latency, stream=False, error='client disconnected',
+                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+            )
+            return JSONResponse(
+                {'error': {'message': 'client disconnected',
+                           'type': 'invalid_request_error',
+                           'code': 'client_disconnected'}},
+                status_code=499,
+            )
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             return _failed(
                 str(exc), 502, 'api_error',
@@ -1868,7 +1885,24 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
-        resp = await client.send(req, stream=True)
+        resp = await gateway.await_with_disconnect(client.send(req, stream=True), request)
+    except gateway.ClientDisconnectedError:
+        await client.aclose()
+        latency = int((time.time() - started) * 1000)
+        gateway._record(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
+                        'client disconnected', True, effort=effort, account_expected=False)
+        tap_svc.capture(
+            body=client_body, headers=request.headers.items(), key=key, ua=ua,
+            path='/v1/responses', protocol='responses', status=499,
+            latency_ms=latency, stream=True, error='client disconnected',
+            upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+        )
+        return JSONResponse(
+            {'error': {'message': 'client disconnected',
+                       'type': 'invalid_request_error',
+                       'code': 'client_disconnected'}},
+            status_code=499,
+        )
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
         latency = int((time.time() - started) * 1000)
@@ -1899,7 +1933,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             pass
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
-                        ua, text, True)
+                        ua, text, True, effort=effort,
+                        account=gateway.upstream_account(resp))
         err_type, err_code = _upstream_error_meta(parsed, resp.status_code)
         return _failed(_upstream_error_text(parsed, None, fallback=text),
                        resp.status_code, err_type=err_type, code=err_code,
@@ -1931,12 +1966,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
         last_yield_at = time.monotonic()
+        reader = gateway.DisconnectAwareByteReader(resp, request)
 
         try:
-            async for chunk in resp.aiter_bytes():
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    break
+            async for chunk in reader:
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
@@ -2014,7 +2047,12 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if error_text:
                     break
 
-            if error_text:
+            if reader.client_disconnected and error_text is None:
+                error_text = 'client disconnected'
+
+            if error_text == 'client disconnected':
+                pass
+            elif error_text:
                 # 收尾事件已发出就不能再报错了（客户端已按成功处理），所以
                 # 先发终止事件之外的失败事件、**不**走 finish()
                 failed_event = _event('response.failed', {
@@ -2035,7 +2073,12 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            if error_text is None:
+                error_text = 'client disconnected'
+            raise
         finally:
+            await reader.aclose()
             await resp.aclose()
             await client.aclose()
             latency = int((time.time() - started) * 1000)
@@ -2046,17 +2089,24 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             # Hermes 的消耗完全看不见）。当时 credit 却已经从同一个 usage 取了，
             # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
             usage = translator.usage if isinstance(translator.usage, dict) else {}
+            pt = _as_int(usage.get('prompt_tokens'))
+            ct = _as_int(usage.get('completion_tokens'))
+            rec_status = (
+                499
+                if (error_text == 'client disconnected' and first_token_ms is None and pt == 0 and ct == 0)
+                else 200
+            )
             gateway._record(
-                key, ip, model, mapped or '', 200,
-                _as_int(usage.get('prompt_tokens')),
-                _as_int(usage.get('completion_tokens')),
+                key, ip, model, mapped or '', rec_status,
+                pt,
+                ct,
                 latency, ua, error_text, True,
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                effort=effort,
+                effort=effort, account=gateway.upstream_account(resp),
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=200,
+                path='/v1/responses', protocol='responses', status=rec_status,
                 latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                 text=raw_stream.text(), usage=usage, error=error_text,
                 upstream_body=payload, upstream_headers=up_headers,

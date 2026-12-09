@@ -936,6 +936,103 @@ def _scan_sse(pending: str, usage: dict,
 # 首帧探测缓冲上限：正常 SSE 帧远小于它；异常上游持续发无换行大块时，
 # 超过就只保留尾部（见响应循环里的注释）。
 _FIRST_FRAME_BUF_MAX = 1 << 20
+# 等待上游响应头或下一块流数据超过该阈值后，按该间隔（秒）轮询客户端是否已断连。
+DISCONNECT_POLL_INTERVAL = 1.0
+
+
+class ClientDisconnectedError(Exception):
+    """客户端在等待上游响应头返回前已主动断开连接。"""
+
+
+async def is_client_disconnected(request: object) -> bool:
+    fn = getattr(request, 'is_disconnected', None)
+    if fn is None:
+        return False
+    return bool(await fn())
+
+
+async def await_with_disconnect(coro, request: object,
+                                *, interval: float | None = None):
+    """等待上游协程完成；仅当等待超过 interval（默认 1.0s）后每 interval 检查一次客户端断连。"""
+    poll = DISCONNECT_POLL_INTERVAL if interval is None else max(0.01, float(interval))
+    task = asyncio.create_task(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll)
+            if done:
+                return task.result()
+            if await is_client_disconnected(request):
+                if not task.done():
+                    task.cancel()
+                try:
+                    late_resp = await task
+                except (BaseException, asyncio.CancelledError):
+                    late_resp = None
+                if late_resp is not None and hasattr(late_resp, 'aclose'):
+                    try:
+                        await late_resp.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise ClientDisconnectedError('client disconnected')
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (BaseException, asyncio.CancelledError):
+                pass
+        raise
+
+
+class DisconnectAwareByteReader:
+    """包装 resp.aiter_bytes()：静默等待下一块超过 poll 秒时每 poll 秒检查客户端断连。"""
+
+    def __init__(self, resp: object, request: object,
+                 *, interval: float | None = None) -> None:
+        self._aiter = resp.aiter_bytes().__aiter__()  # type: ignore[attr-defined]
+        self._request = request
+        self._poll = DISCONNECT_POLL_INTERVAL if interval is None else max(0.01, float(interval))
+        self._next_task: asyncio.Task | None = None
+        self.client_disconnected = False
+
+    def __aiter__(self):
+        return self
+
+    async def aclose(self) -> None:
+        if self._next_task is not None:
+            if not self._next_task.done():
+                self._next_task.cancel()
+            try:
+                await self._next_task
+            except (BaseException, asyncio.CancelledError):
+                pass
+            self._next_task = None
+        aclose_fn = getattr(self._aiter, 'aclose', None)
+        if aclose_fn is not None:
+            try:
+                await aclose_fn()
+            except RuntimeError:
+                pass
+
+    async def __anext__(self) -> bytes:
+        while True:
+            if self._next_task is None:
+                self._next_task = asyncio.create_task(self._aiter.__anext__())
+            done, _ = await asyncio.wait({self._next_task}, timeout=self._poll)
+            if not done:
+                if await is_client_disconnected(self._request):
+                    self.client_disconnected = True
+                    await self.aclose()
+                    raise StopAsyncIteration
+                continue
+            t = self._next_task
+            self._next_task = None
+            chunk = t.result()
+            if await is_client_disconnected(self._request):
+                self.client_disconnected = True
+                await self.aclose()
+                raise StopAsyncIteration
+            return chunk
 
 
 def _has_data_frame(text: str) -> bool:
@@ -1427,7 +1524,8 @@ async def _chat(request: Request, upstream_path: str):
     if not stream:
         try:
             async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
-                resp = await client.post(url, json=body, headers=up_headers)
+                resp = await await_with_disconnect(
+                    client.post(url, json=body, headers=up_headers), request)
             latency = int((time.time() - started) * 1000)
             usage = {}
             try:
@@ -1470,6 +1568,23 @@ async def _chat(request: Request, upstream_path: str):
                 return JSONResponse(data, status_code=resp.status_code, headers=headers)
             return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
                                 status_code=resp.status_code, headers=headers)
+        except ClientDisconnectedError:
+            latency = int((time.time() - started) * 1000)
+            _record(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
+                    'client disconnected', False, effort=effort, account_expected=False)
+            await asyncio.to_thread(
+                tap_svc.capture,
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=upstream_path, protocol='chat', status=499, latency_ms=latency,
+                stream=False, error='client disconnected', upstream_body=body,
+                upstream_headers=up_headers, trace_id=trace_id,
+            )
+            return JSONResponse(
+                {'error': {'message': 'client disconnected',
+                           'type': 'invalid_request_error',
+                           'code': 'client_disconnected'}},
+                status_code=499,
+            )
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
             _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
@@ -1487,7 +1602,25 @@ async def _chat(request: Request, upstream_path: str):
     client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
     try:
         req = client.build_request('POST', url, json=body, headers=up_headers)
-        resp = await client.send(req, stream=True)
+        resp = await await_with_disconnect(client.send(req, stream=True), request)
+    except ClientDisconnectedError:
+        await client.aclose()
+        latency = int((time.time() - started) * 1000)
+        _record(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
+                'client disconnected', True, effort=effort, account_expected=False)
+        await asyncio.to_thread(
+            tap_svc.capture,
+            body=client_body, headers=request.headers.items(), key=key, ua=ua,
+            path=upstream_path, protocol='chat', status=499, latency_ms=latency,
+            stream=True, error='client disconnected', upstream_body=body,
+            upstream_headers=up_headers, trace_id=trace_id,
+        )
+        return JSONResponse(
+            {'error': {'message': 'client disconnected',
+                       'type': 'invalid_request_error',
+                       'code': 'client_disconnected'}},
+            status_code=499,
+        )
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
         latency = int((time.time() - started) * 1000)
@@ -1553,13 +1686,9 @@ async def _chat(request: Request, upstream_path: str):
         # 用 monotonic，避免系统时间被 NTP 回拨时把计时器直接跳过。
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
+        reader = DisconnectAwareByteReader(resp, request)
         try:
-            async for chunk in resp.aiter_bytes():
-                # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
-                # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    break
+            async for chunk in reader:
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
@@ -1606,18 +1735,29 @@ async def _chat(request: Request, upstream_path: str):
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+            if reader.client_disconnected and error_text is None:
+                error_text = 'client disconnected'
+        except (asyncio.CancelledError, GeneratorExit):
+            if error_text is None:
+                error_text = 'client disconnected'
+            raise
         finally:
+            await reader.aclose()
             await resp.aclose()
             await client.aclose()
             latency = int((time.time() - started) * 1000)
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
             final_error = error_text or sse_error.get('message')
-            rec_status = (
-                int(sse_error['status'])
-                if (status_code == 200 and sse_error and pt == 0 and ct == 0 and first_token_ms is None)
-                else status_code
-            )
+            if status_code == 200 and pt == 0 and ct == 0 and first_token_ms is None:
+                if error_text == 'client disconnected':
+                    rec_status = 499
+                elif sse_error:
+                    rec_status = int(sse_error['status'])
+                else:
+                    rec_status = status_code
+            else:
+                rec_status = status_code
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, final_error, True, usage=usage,
