@@ -1023,6 +1023,13 @@
     "seriesHunyuan": "騰訊混元",
     "seriesAuto": "自動選擇",
     "seriesOther": "其他",
+    "seriesSenseNova": "商湯 SenseNova",
+    "seriesQwen": "通義千問 Qwen",
+    "seriesRaccoon": "小浣熊",
+    "hidden": "隱藏",
+    "hiddenTitle": "上游目錄標記為隱藏（visible=false），實測可直接調用",
+    "hiddenCountHint": "含 {n} 個隱藏模型",
+    "free": "限時免費",
     "sourceTencent": "騰訊模型介面（含顯示名稱與推理檔位）",
     "sourceUpstream": "上游 /v1/models（無顯示名稱；推理檔位取上游透出值）",
     "sourceNone": "暫無可用的模型資料來源"

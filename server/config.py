@@ -43,7 +43,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.10'
+APP_VERSION = '1.2.11'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -100,6 +100,8 @@ XHX_MODEL_QUEUE_TIMEOUT = max(1, _env_int('XHX_MODEL_QUEUE_TIMEOUT', 35))
 # 流式阶段 Starlette 自带的 listen_for_disconnect 会在断连时直接取消生成器，这里只是
 # 静默期兜底；调小可更快止损，但每条在途流每秒都要多付一次 receive 开销（v1.2.10 降耗）。
 XHX_DISCONNECT_POLL_INTERVAL = max(0.1, _env_float('XHX_DISCONNECT_POLL_INTERVAL', 5.0))
+# 是否在模型目录与 /v1/models 中透出小浣熊官方标记为 visible=false 的隐藏模型（默认开启，实测可直接调用；设 0/off 恢复隐藏）。
+XHX_INCLUDE_HIDDEN_MODELS = _env_bool('XHX_INCLUDE_HIDDEN_MODELS', True)
 # 这些模型的 reasoning 会先吃掉预算：max_tokens 给小了正文就是空字符串。
 # 客户端显式传了小于该值的 max_tokens 时自动抬到该值（0 = 不干预）。
 XHX_MIN_MAX_TOKENS = max(0, _env_int('XHX_MIN_MAX_TOKENS', 128))

@@ -1050,6 +1050,13 @@
     "seriesHunyuan": "Tencent Hunyuan",
     "seriesAuto": "Auto select",
     "seriesOther": "Other",
+    "seriesSenseNova": "SenseNova",
+    "seriesQwen": "Qwen",
+    "seriesRaccoon": "Raccoon",
+    "hidden": "Hidden",
+    "hiddenTitle": "Marked hidden (visible=false) in upstream catalog, verified directly callable",
+    "hiddenCountHint": "incl. {n} hidden",
+    "free": "Limited free",
     "sourceTencent": "Tencent model API (includes display names and reasoning tiers)",
     "sourceUpstream": "Upstream /v1/models (no display names; reasoning tiers come from upstream)",
     "sourceNone": "No model data source available"

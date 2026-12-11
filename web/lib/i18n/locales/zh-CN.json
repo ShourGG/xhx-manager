@@ -1023,6 +1023,13 @@
     "seriesHunyuan": "腾讯混元",
     "seriesAuto": "自动选择",
     "seriesOther": "其他",
+    "seriesSenseNova": "商汤 SenseNova",
+    "seriesQwen": "通义千问 Qwen",
+    "seriesRaccoon": "小浣熊",
+    "hidden": "隐藏",
+    "hiddenTitle": "上游目录标记为隐藏（visible=false），实测可直接调用",
+    "hiddenCountHint": "含 {n} 个隐藏模型",
+    "free": "限时免费",
     "sourceTencent": "腾讯模型接口（含显示名与推理档位）",
     "sourceUpstream": "上游 /v1/models（无显示名；推理档位取上游透出值）",
     "sourceNone": "暂无可用的模型数据来源"

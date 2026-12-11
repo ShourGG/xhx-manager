@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.2.11（2026-12-11）
+
+### 透出官方隐藏模型与面板模型中心展示修复
+- **透出小浣熊官方 `visible: false` 隐藏模型（`XHX_INCLUDE_HIDDEN_MODELS=1` 默认开启）**：`xhx.model_catalog` 新增 `include_hidden` 参数并默认透出上游目录中标记为 `visible: false` 的隐藏模型（设 `XHX_INCLUDE_HIDDEN_MODELS=0` 可恢复隐藏），同时自动识别各分类 `default_model` / `default_models` 标注 `is_default=True`；`modelcatalog._build` 按「可见模型在前、隐藏模型在后、`Office-Raccoon-Default` 置底」稳定排序，`/api/model-catalog` 与 `/v1/models` 同步可见。
+- **修复模型中心多模态、限免、纯推理与促销说明展示**：`modelcatalog.decorate` 补齐 `hidden`、`is_default`、`billing_status_note`、`native_modality`（依据 `vision` tag 准确区分 `multimodal` / `text`，消除原先全部显示「待核实」的问题）及 `native_modality_source`；当 `billing_status == 'limited_free'` 或倍率为 `0` 时自动追加 `限时免费` tag，`hidden` 模型追加 `hidden` tag；修正 `only_reasoning` 恒为 `False`（小浣熊 `can_disable=false` 表示强制带思考同时输出正文，不再误标为「仅推理」）；`summarize()` 补充 `hidden` 与 `free` 统计。
+- **模型中心筛选与多语言补全**：`isFreeModel` 扩展支持 `billing_status === 'limited_free'` 与 `x0` / `x0.0` 倍率（严防 `x0.2` / `x0.25` 误判）；模型中心新增「限时免费」「隐藏」筛选胶囊、可用模型统计卡隐藏数量副文案、限免翠绿徽章与 `billing_status_note` 促销说明、琥珀色「隐藏」徽章，以及 `商汤 SenseNova` / `通义千问 Qwen` / `小浣熊` 系列配色与 5 语言（`zh-CN / zh-TW / en / ja / ko`）本地化文案。
+
 ## v1.2.10（2026-12-10）
 
 ### 断连轮询降耗：晚高峰单核 CPU 打满、首字延迟 75~140s 的根因修复
