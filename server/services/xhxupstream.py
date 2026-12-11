@@ -673,15 +673,17 @@ async def _iter(frames: list[bytes]):
 async def _paced_iter(frames: list[bytes]):
     if not frames:
         return
-    raw_pace = getattr(config, 'XHX_SYNTH_PACE_MS', 8)
-    pace_ms = max(0, int(8 if raw_pace is None else raw_pace))
+    raw_pace = getattr(config, 'XHX_SYNTH_PACE_MS', 2)
+    pace_ms = max(0, int(2 if raw_pace is None else raw_pace))
+    raw_batches = getattr(config, 'XHX_SYNTH_MAX_BATCHES', 3)
+    max_batches = max(1, int(3 if raw_batches is None else raw_batches))
     if pace_ms <= 0 or len(frames) <= 2:
         for f in frames:
             yield f
         return
     yield frames[0]
     mid = frames[1:-1]
-    batch_size = max(1, (len(mid) + 9) // 10)
+    batch_size = max(1, (len(mid) + max_batches - 1) // max_batches)
     delay = pace_ms / 1000.0
     for i in range(0, len(mid), batch_size):
         await asyncio.sleep(delay)

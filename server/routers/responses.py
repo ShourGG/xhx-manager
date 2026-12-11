@@ -1745,8 +1745,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         custom_tool_names = bridge.custom_names
         payload = to_chat_request(body, custom_tool_names, bridge)
     except Exception as exc:  # noqa: BLE001
-        gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+        await gateway._arecord(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
+                               account_expected=False)
         return _failed(f'请求转换失败：{exc}', 400)
 
     if not payload.get('messages'):
@@ -1771,8 +1771,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     try:
         upstream = upstreamsvc.resolve_for_key(key)
     except upstreamsvc.UpstreamUnavailable as exc:
-        gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+        await gateway._arecord(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
+                               account_expected=False)
         return _failed(str(exc), 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
@@ -1799,7 +1799,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 data = None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
-            gateway._record(
+            await gateway._arecord(
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
@@ -1814,15 +1814,16 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         body.get('parallel_tool_calls'))
                 except Exception:  # noqa: BLE001 - 翻译失败不该影响抓包
                     client_doc = None
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses',
-                status=resp.status_code, latency_ms=latency, stream=False,
-                payload=data, usage=usage,
-                error=None if resp.status_code < 400 else str(data)[:500],
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_doc,
-            )
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/responses', protocol='responses',
+                    status=resp.status_code, latency_ms=latency, stream=False,
+                    payload=data, usage=usage,
+                    error=None if resp.status_code < 400 else str(data)[:500],
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_doc,
+                )
             if resp.status_code >= 400:
                 err_type, err_code = _upstream_error_meta(data, resp.status_code)
                 return _failed(_upstream_error_text(data, resp), resp.status_code,
@@ -1849,14 +1850,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             )
         except gateway.ClientDisconnectedError:
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
-                            'client disconnected', False, effort=effort, account_expected=False)
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=499,
-                latency_ms=latency, stream=False, error='client disconnected',
-                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            await gateway._arecord(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
+                                   'client disconnected', False, effort=effort, account_expected=False)
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/responses', protocol='responses', status=499,
+                    latency_ms=latency, stream=False, error='client disconnected',
+                    upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+                )
             return JSONResponse(
                 {'error': {'message': 'client disconnected',
                            'type': 'invalid_request_error',
@@ -1870,14 +1872,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 else 'invalid_custom_tool_arguments')
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
-                            account_expected=gateway._account_expected_after_error(exc))
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=502,
-                latency_ms=latency, stream=False, error=str(exc),
-                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            await gateway._arecord(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+                                   account_expected=gateway._account_expected_after_error(exc))
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/responses', protocol='responses', status=502,
+                    latency_ms=latency, stream=False, error=str(exc),
+                    upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+                )
             return _failed(f'上游不可用：{exc}', 502)
 
     # ── 流式 ──
@@ -1889,14 +1892,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except gateway.ClientDisconnectedError:
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
-                        'client disconnected', True, effort=effort, account_expected=False)
-        tap_svc.capture(
-            body=client_body, headers=request.headers.items(), key=key, ua=ua,
-            path='/v1/responses', protocol='responses', status=499,
-            latency_ms=latency, stream=True, error='client disconnected',
-            upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
-        )
+        await gateway._arecord(key, ip, model, mapped or '', 499, 0, 0, latency, ua,
+                               'client disconnected', True, effort=effort, account_expected=False)
+        if gateway._should_capture():
+            await gateway._acapture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path='/v1/responses', protocol='responses', status=499,
+                latency_ms=latency, stream=True, error='client disconnected',
+                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+            )
         return JSONResponse(
             {'error': {'message': 'client disconnected',
                        'type': 'invalid_request_error',
@@ -1906,8 +1910,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
-                        account_expected=gateway._account_expected_after_error(exc))
+        await gateway._arecord(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+                               account_expected=gateway._account_expected_after_error(exc))
         return _failed(f'上游不可用：{exc}', 502)
 
     upstream_closed = False
@@ -1945,9 +1949,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             except ValueError:
                 pass
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
-                            ua, text, True, effort=effort,
-                            account=gateway.upstream_account(resp))
+            await gateway._arecord(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
+                                   ua, text, True, effort=effort,
+                                   account=gateway.upstream_account(resp))
             err_type, err_code = _upstream_error_meta(parsed, resp.status_code)
             return _failed(_upstream_error_text(parsed, None, fallback=text),
                            resp.status_code, err_type=err_type, code=err_code,
@@ -2114,7 +2118,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if (error_text == 'client disconnected' and first_token_ms is None and pt == 0 and ct == 0)
                 else 200
             )
-            gateway._record(
+            await gateway._arecord(
                 key, ip, model, mapped or '', rec_status,
                 pt,
                 ct,
@@ -2122,14 +2126,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                 effort=effort, account=gateway.upstream_account(resp),
             )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=rec_status,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_stream.text() or None,
-            )
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/responses', protocol='responses', status=rec_status,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_stream.text() or None,
+                )
 
     try:
         return gateway.GuardedStreamingResponse(

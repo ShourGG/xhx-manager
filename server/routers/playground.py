@@ -90,7 +90,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
-        gateway._record(
+        await gateway._arecord(
             None, ip, model_sent, '', 502, 0, 0,
             int((time.time() - started) * 1000),
             request.headers.get('user-agent'), str(exc), body.stream,
@@ -124,7 +124,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         except Exception:  # noqa: BLE001
             pass
         # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段都在这一份里
-        gateway._record(
+        await gateway._arecord(
             None, ip, model_sent, '', resp.status_code,
             int(usage.get('prompt_tokens') or 0),
             int(usage.get('completion_tokens') or 0),
@@ -162,7 +162,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 yield chunk
         finally:
             await _close_upstream()
-            gateway._record(
+            await gateway._arecord(
                 None, ip, model_sent, '', resp.status_code,
                 int(usage.get('prompt_tokens') or 0),
                 int(usage.get('completion_tokens') or 0),

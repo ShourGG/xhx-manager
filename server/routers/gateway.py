@@ -603,70 +603,92 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
     # 与峰谷档计价，两处各取一次 time.time() 会在整点/整点边界上算出两个价。
     log_ts = int(time.time())
 
-    try:
-        # realm 由**实际发往上游的模型名**判定（上游按 `cn:` / `global:` 前缀路由）：
-        # 它决定这次调用实际走了哪个账号池，也是界面按版本切换日志/统计的依据。
-        #
-        # 有「模型映射」时判**映射后**的名字（issue #47）：请求名可能是个别名，
-        # 别名本身不带前缀，按它判会把一次真实的国际版调用记成国内版，界面按
-        # 版本筛选时这条就跑到另一栏去了。没有映射时 mapped 为空，判请求名。
-        #
-        # **所有外部来源的文本都要清洗 + 截断**（`db._clean`）：
-        #   * `model` 来自请求体，长度无上限。此前一个 1 MiB 的 model 会被写进
-        #     `request_logs.model`、`mapped_model` 以及 `usage_daily.model`
-        #     **三处**（后者还在主键里，等于再加一份索引），单次请求就能放大
-        #     数 MB —— 持密钥者可用少量请求把库撑大（实测 11 次请求 25MB）。
-        #   * `ua` / `error` 同样来自外部（error 还含上游响应原文），带换行就能
-        #     在日志页伪造出额外行，污染排查。
-        # 清洗只影响入库文本，**不影响转发给上游的内容**（body 早已发走）。
-        model_clean = db._clean(model, 128)
-        realm = db.realm_of_model(db._clean(mapped, 128) or model_clean)
-        db.add_request_log(
-            ts=log_ts,
-            key_id=key['id'] if key else None,
-            ip=db._clean(ip, 64),
-            model=model_clean,
-            mapped_model=db._clean(mapped, 128),
-            account_expected=int(account_expected and bool(model_clean or mapped)),
-            status=status,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            latency_ms=latency,
-            first_token_ms=first_token,
-            first_frame_ms=first_frame,
-            ua=db._clean(ua, 512),
-            error=db._clean(error, 500),
-            stream=1 if stream else 0,
-            credit=credit,
-            realm=realm,
-            cache_hit_tokens=cache_hit,
-            cache_miss_tokens=cache_miss,
-            cache_write_tokens=cache_write,
-            # 思考强度只作展示：客户端传什么记什么，不做推断（NULL=没传/旧记录）。
-            effort=db._clean(effort, 16) if effort else None,
-            # 客户端渠道（issue #233）：UA 归类，供日志页按来源排查限流来源。
-            channel=client_channel(ua),
-            account=db._clean(account, 128) if account else None,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('写入请求日志失败（不影响请求）: %s', exc)
-        return
-
-    if key:
+    with db.transaction():
         try:
-            total = pt + ct
-            # credit 一并传入：密钥的**积分额度**（issue #27）靠它累计。
-            # 原先只记 token，积分用量就永远是 0，超限判定无从谈起。
-            keysvc.touch(key, ip, total, credit)
-            if total or credit:
-                # cache 两段与时刻一并传入（issue #380）：费用要按命中价 /
-                # 未命中价、以及高峰 / 空闲两档分别计价，缺任一样就只能估成
-                # 「整段输入按未命中价」，长对话会高估好几倍。
-                db.bump_usage(key['id'], model_clean, pt, ct, credit, realm=realm,
-                              cache_hit=cache_hit, cache_miss=cache_miss,
-                              ts=log_ts)
+            with db.savepoint():
+                # realm 由**实际发往上游的模型名**判定（上游按 `cn:` / `global:` 前缀路由）：
+                # 它决定这次调用实际走了哪个账号池，也是界面按版本切换日志/统计的依据。
+                #
+                # 有「模型映射」时判**映射后**的名字（issue #47）：请求名可能是个别名，
+                # 别名本身不带前缀，按它判会把一次真实的国际版调用记成国内版，界面按
+                # 版本筛选时这条就跑到另一栏去了。没有映射时 mapped 为空，判请求名。
+                #
+                # **所有外部来源的文本都要清洗 + 截断**（`db._clean`）：
+                #   * `model` 来自请求体，长度无上限。此前一个 1 MiB 的 model 会被写进
+                #     `request_logs.model`、`mapped_model` 以及 `usage_daily.model`
+                #     **三处**（后者还在主键里，等于再加一份索引），单次请求就能放大
+                #     数 MB —— 持密钥者可用少量请求把库撑大（实测 11 次请求 25MB）。
+                #   * `ua` / `error` 同样来自外部（error 还含上游响应原文），带换行就能
+                #     在日志页伪造出额外行，污染排查。
+                # 清洗只影响入库文本，**不影响转发给上游的内容**（body 早已发走）。
+                model_clean = db._clean(model, 128)
+                realm = db.realm_of_model(db._clean(mapped, 128) or model_clean)
+                db.add_request_log(
+                    ts=log_ts,
+                    key_id=key['id'] if key else None,
+                    ip=db._clean(ip, 64),
+                    model=model_clean,
+                    mapped_model=db._clean(mapped, 128),
+                    account_expected=int(account_expected and bool(model_clean or mapped)),
+                    status=status,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    latency_ms=latency,
+                    first_token_ms=first_token,
+                    first_frame_ms=first_frame,
+                    ua=db._clean(ua, 512),
+                    error=db._clean(error, 500),
+                    stream=1 if stream else 0,
+                    credit=credit,
+                    realm=realm,
+                    cache_hit_tokens=cache_hit,
+                    cache_miss_tokens=cache_miss,
+                    cache_write_tokens=cache_write,
+                    # 思考强度只作展示：客户端传什么记什么，不做推断（NULL=没传/旧记录）。
+                    effort=db._clean(effort, 16) if effort else None,
+                    # 客户端渠道（issue #233）：UA 归类，供日志页按来源排查限流来源。
+                    channel=client_channel(ua),
+                    account=db._clean(account, 128) if account else None,
+                )
         except Exception as exc:  # noqa: BLE001
-            logger.warning('累计用量失败（不影响请求）: %s', exc)
+            logger.warning('写入请求日志失败（不影响请求）: %s', exc)
+            return
+
+        if key:
+            try:
+                with db.savepoint():
+                    total = pt + ct
+                    # credit 一并传入：密钥的**积分额度**（issue #27）靠它累计。
+                    # 原先只记 token，积分用量就永远是 0，超限判定无从谈起。
+                    keysvc.touch(key, ip, total, credit)
+                    if total or credit:
+                        # cache 两段与时刻一并传入（issue #380）：费用要按命中价 /
+                        # 未命中价、以及高峰 / 空闲两档分别计价，缺任一样就只能估成
+                        # 「整段输入按未命中价」，长对话会高估好几倍。
+                        db.bump_usage(key['id'], model_clean, pt, ct, credit, realm=realm,
+                                      cache_hit=cache_hit, cache_miss=cache_miss,
+                                      ts=log_ts)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('累计用量失败（不影响请求）: %s', exc)
+
+
+async def _arecord(*args: object, **kwargs: object) -> None:
+    with config.shield_cancel():
+        await asyncio.to_thread(_record, *args, **kwargs)
+
+
+_ORIG_TAP_CAPTURE = tap_svc.capture
+
+
+def _should_capture() -> bool:
+    return (tap_svc.capture is not _ORIG_TAP_CAPTURE) or tap_svc.enabled()
+
+
+async def _acapture(**kwargs: object) -> None:
+    if not _should_capture():
+        return
+    with config.shield_cancel():
+        await asyncio.to_thread(tap_svc.capture, **kwargs)
 
 
 def _global_ip_blocked(ip: str) -> bool:
@@ -1193,7 +1215,7 @@ async def list_models(request: Request):
             resp = await client.get(f'{upstream["base_url"]}/v1/models',
                                     headers=_upstream_headers(upstream))
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
+        await _arecord(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
         payload = _scope_models(resp.json(), key)
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
@@ -1210,7 +1232,7 @@ async def list_models(request: Request):
         return JSONResponse(payload, status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
+        await _arecord(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
         return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
 
@@ -1574,21 +1596,21 @@ async def _chat(request: Request, upstream_path: str):
             # 记账用「实际回给客户端的」状态码：11102 改判成 404 之后，日志里再写
             # 503 会让人以为号池挂了（与响应体不一致）。
             rec_status = 404 if missing is not None else resp.status_code
-            _record(
+            await _arecord(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
                 account=upstream_account(resp),
             )
             # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
             # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
-            await asyncio.to_thread(
-                tap_svc.capture,
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=rec_status,
-                latency_ms=latency, stream=False, payload=data, usage=usage,
-                error=error, upstream_body=body, upstream_headers=up_headers,
-                trace_id=trace_id,
-            )
+            if _should_capture():
+                await _acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=rec_status,
+                    latency_ms=latency, stream=False, payload=data, usage=usage,
+                    error=error, upstream_body=body, upstream_headers=up_headers,
+                    trace_id=trace_id,
+                )
             if missing is not None:
                 return JSONResponse(missing, status_code=404)
             retry_after = None
@@ -1601,15 +1623,15 @@ async def _chat(request: Request, upstream_path: str):
                                 status_code=resp.status_code, headers=headers)
         except ClientDisconnectedError:
             latency = int((time.time() - started) * 1000)
-            _record(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
-                    'client disconnected', False, effort=effort, account_expected=False)
-            await asyncio.to_thread(
-                tap_svc.capture,
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=499, latency_ms=latency,
-                stream=False, error='client disconnected', upstream_body=body,
-                upstream_headers=up_headers, trace_id=trace_id,
-            )
+            await _arecord(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
+                           'client disconnected', False, effort=effort, account_expected=False)
+            if _should_capture():
+                await _acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=499, latency_ms=latency,
+                    stream=False, error='client disconnected', upstream_body=body,
+                    upstream_headers=up_headers, trace_id=trace_id,
+                )
             return JSONResponse(
                 {'error': {'message': 'client disconnected',
                            'type': 'invalid_request_error',
@@ -1618,15 +1640,15 @@ async def _chat(request: Request, upstream_path: str):
             )
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
-            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
-                    account_expected=_account_expected_after_error(exc))
-            await asyncio.to_thread(
-                tap_svc.capture,
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=502, latency_ms=latency,
-                stream=False, error=str(exc), upstream_body=body,
-                upstream_headers=up_headers, trace_id=trace_id,
-            )
+            await _arecord(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+                           account_expected=_account_expected_after_error(exc))
+            if _should_capture():
+                await _acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=502, latency_ms=latency,
+                    stream=False, error=str(exc), upstream_body=body,
+                    upstream_headers=up_headers, trace_id=trace_id,
+                )
             return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
     # 流式转发
@@ -1637,15 +1659,15 @@ async def _chat(request: Request, upstream_path: str):
     except ClientDisconnectedError:
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
-                'client disconnected', True, effort=effort, account_expected=False)
-        await asyncio.to_thread(
-            tap_svc.capture,
-            body=client_body, headers=request.headers.items(), key=key, ua=ua,
-            path=upstream_path, protocol='chat', status=499, latency_ms=latency,
-            stream=True, error='client disconnected', upstream_body=body,
-            upstream_headers=up_headers, trace_id=trace_id,
-        )
+        await _arecord(key, ip, requested_model or '', mapped or '', 499, 0, 0, latency, ua,
+                       'client disconnected', True, effort=effort, account_expected=False)
+        if _should_capture():
+            await _acapture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=upstream_path, protocol='chat', status=499, latency_ms=latency,
+                stream=True, error='client disconnected', upstream_body=body,
+                upstream_headers=up_headers, trace_id=trace_id,
+            )
         return JSONResponse(
             {'error': {'message': 'client disconnected',
                        'type': 'invalid_request_error',
@@ -1655,8 +1677,8 @@ async def _chat(request: Request, upstream_path: str):
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), True, effort=effort,
-                account_expected=_account_expected_after_error(exc))
+        await _arecord(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), True, effort=effort,
+                       account_expected=_account_expected_after_error(exc))
         return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
     upstream_closed = False
@@ -1692,8 +1714,8 @@ async def _chat(request: Request, upstream_path: str):
             latency = int((time.time() - started) * 1000)
             missing = _model_missing_body(payload, text) if status_code >= 500 else None
             rec_status = 404 if missing is not None else status_code
-            _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
-                    latency, ua, text[:500], True, effort=effort, account=upstream_account(resp))
+            await _arecord(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
+                           latency, ua, text[:500], True, effort=effort, account=upstream_account(resp))
             if missing is not None:
                 return JSONResponse(missing, status_code=404)
             headers = _retry_after_header(
@@ -1809,20 +1831,20 @@ async def _chat(request: Request, upstream_path: str):
                     rec_status = status_code
             else:
                 rec_status = status_code
-            _record(
+            await _arecord(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, final_error, True, usage=usage,
                 first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
                 account=upstream_account(resp),
             )
-            await asyncio.to_thread(
-                tap_svc.capture,
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=rec_status,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=final_error,
-                upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            if _should_capture():
+                await _acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=rec_status,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=final_error,
+                    upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
+                )
 
     try:
         return GuardedStreamingResponse(

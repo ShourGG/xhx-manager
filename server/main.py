@@ -23,7 +23,7 @@ from .routers import (
     playground, pgsync as pgsync_router, redpackets, responses, security as security_router,
     settings, stats, tap as tap_router, tokens, upstreams,
 )
-from .services import dbmaintenance, gatewaycors, pgsync, versioncheck, xhxtasks
+from .services import dbmaintenance, gatewaycors, pgsync, versioncheck, xhxaccounts, xhxtasks
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
 # 一旦出现 emoji（账号昵称就可能带）就会抛 UnicodeEncodeError —— 与「成长任务」
@@ -79,6 +79,10 @@ async def _stop_services() -> None:
     dbmaintenance.stop_scheduler()
     xhxtasks.stop_scheduler()
     pgsync.stop_scheduler()
+    try:
+        xhxaccounts.flush_pending_usage()
+    except Exception:  # noqa: BLE001
+        logger.warning('停机排空账号使用计数失败', exc_info=True)
     # 出站客户端是共享的（issue #144：Windows 上每次新建要 ~1 秒），
     # 退出时统一关掉，别把连接池与 SSL 上下文丢在原地。
     await config.close_clients()
