@@ -15,13 +15,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import threading
 import time
 from typing import Any
 
 from .. import config, db
 from . import xhx
+
+logger = logging.getLogger(__name__)
 
 RATE_COOLDOWN = 10 * 60
 # 某账号对某模型回了「模型不存在」：这段时间内该模型不再派给它（其它模型照常）
@@ -38,16 +42,26 @@ _model_block: dict[tuple[int, str], float] = {}
 _v2_block: dict[str, float] = {}
 _sticky_conv: dict[str, tuple[str, float]] = {}
 _cache_db_path: str = ''
+_cand_cache: list[dict] = []
+_cand_cache_key: tuple[str, int, int] = ('', 0, -1)
+_pending_usage: dict[int, tuple[int, int]] = {}
+_flush_scheduled: bool = False
+_flush_gen: int = 0
 
 
 def _sync_cache_scope() -> None:
-    global _cache_db_path
+    global _cache_db_path, _cand_cache_key, _flush_scheduled, _flush_gen
     cur = str(config.DB_PATH)
     if cur != _cache_db_path:
         _cache_db_path = cur
         _model_block.clear()
         _v2_block.clear()
         _sticky_conv.clear()
+        _cand_cache.clear()
+        _cand_cache_key = ('', 0, -1)
+        _pending_usage.clear()
+        _flush_scheduled = False
+        _flush_gen += 1
 
 
 # ── 读写 ─────────────────────────────────────────────────────────────
@@ -70,15 +84,21 @@ def _row(row) -> dict:
 
 
 def all_raw() -> list[dict]:
+    if _pending_usage:
+        flush_pending_usage()
     return [_row(r) for r in db.query('SELECT * FROM xhx_accounts ORDER BY id ASC')]
 
 
 def get(account_id: int) -> dict | None:
+    if _pending_usage:
+        flush_pending_usage()
     row = db.query_one('SELECT * FROM xhx_accounts WHERE id = ?', (int(account_id),))
     return _row(row) if row else None
 
 
 def get_by_uid(uid: str) -> dict | None:
+    if _pending_usage:
+        flush_pending_usage()
     row = db.query_one('SELECT * FROM xhx_accounts WHERE uid = ?', (str(uid),))
     return _row(row) if row else None
 
@@ -239,6 +259,8 @@ def reset_state(account_id: int) -> None:
 
 
 def delete(account_id: int) -> bool:
+    if _pending_usage:
+        flush_pending_usage()
     acct = get(account_id)
     if not acct:
         return False
@@ -247,6 +269,7 @@ def delete(account_id: int) -> bool:
     with _lock:
         _sync_cache_scope()
         _in_flight.pop(int(account_id), None)
+        _pending_usage.pop(int(account_id), None)
         _v2_block.pop(str(acct.get('uid') or ''), None)
     return True
 
@@ -266,10 +289,99 @@ def _candidate_row(row) -> dict:
     return d
 
 
+def _load_candidates_locked() -> list[dict]:
+    global _cand_cache, _cand_cache_key
+    key = (str(config.DB_PATH), id(db.connect()), db._accounts_write_seq)
+    if key != _cand_cache_key:
+        rows = [_candidate_row(r) for r in db.query(_CANDIDATE_SQL)]
+        if _pending_usage:
+            for a in rows:
+                pend = _pending_usage.get(a['id'])
+                if pend is not None:
+                    a['last_used_at'] = max(int(a.get('last_used_at') or 0), pend[0])
+        _cand_cache = rows
+        _cand_cache_key = key
+    return _cand_cache
+
+
+def flush_pending_usage() -> int:
+    """将内存累积的选号 last_used_at / requests 计数批量合并刷入 SQLite。"""
+    global _cand_cache_key
+    with _lock:
+        _sync_cache_scope()
+        if not _pending_usage:
+            return 0
+        batch = dict(_pending_usage)
+        _pending_usage.clear()
+        db_path = str(config.DB_PATH)
+
+    seq_before = 0
+    seq_after = 0
+    try:
+        with db.transaction():
+            seq_before = db._accounts_write_seq
+            for aid, (ts, cnt) in batch.items():
+                db.execute(
+                    'UPDATE xhx_accounts SET '
+                    'last_used_at = MAX(COALESCE(last_used_at, 0), ?), '
+                    'requests = requests + ? WHERE id = ?',
+                    (ts, cnt, aid),
+                )
+            seq_after = db._accounts_write_seq
+    except Exception:
+        with _lock:
+            if str(config.DB_PATH) == db_path:
+                for aid, (ts, cnt) in batch.items():
+                    prev_ts, prev_cnt = _pending_usage.get(aid, (0, 0))
+                    _pending_usage[aid] = (max(prev_ts, ts), prev_cnt + cnt)
+        logger.warning('刷新账号使用计数失败，已保留待重试批次（%d 个账号）', len(batch), exc_info=True)
+        raise
+
+    with _lock:
+        if _cand_cache_key[0] == db_path and _cand_cache_key[2] == seq_before:
+            _cand_cache_key = (db_path, _cand_cache_key[1], seq_after)
+    return len(batch)
+
+
+async def _deferred_flush(gen: int, target_db: str) -> None:
+    global _flush_scheduled, _flush_gen
+    cancelled = False
+    try:
+        await asyncio.sleep(2.0)
+        with _lock:
+            if _cache_db_path != target_db:
+                return
+        await asyncio.to_thread(flush_pending_usage)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except Exception:  # noqa: BLE001
+        logger.warning('账号使用计数延迟刷盘失败', exc_info=True)
+    finally:
+        reschedule: tuple[int, str] | None = None
+        with _lock:
+            if _flush_gen == gen and _cache_db_path == target_db:
+                if not cancelled and _pending_usage:
+                    _flush_gen += 1
+                    reschedule = (_flush_gen, target_db)
+                else:
+                    _flush_scheduled = False
+        if reschedule is not None:
+            try:
+                asyncio.get_running_loop()
+                config.spawn_detached_task(_deferred_flush(*reschedule))
+            except Exception:  # noqa: BLE001
+                with _lock:
+                    if _flush_gen == reschedule[0]:
+                        _flush_scheduled = False
+
+
 def candidates(now: int | None = None) -> list[dict]:
     now = int(now or time.time())
-    rows = [_candidate_row(r) for r in db.query(_CANDIDATE_SQL)]
-    return [a for a in rows if health(a, now) == 'ok']
+    with _lock:
+        _sync_cache_scope()
+        rows = _load_candidates_locked()
+        return [dict(a) for a in rows if health(a, now) == 'ok']
 
 
 def _uid_of(uid_or_acct: Any) -> str:
@@ -353,22 +465,42 @@ def model_blocked(account_id: int, model: str | None) -> bool:
 
 def model_unavailable_everywhere(model: str | None) -> bool:
     """所有可用账号都对这个模型回过「不存在」——那就是模型本身不存在，不是没号可用。"""
-    pool = candidates()
+    key = _model_key(model)
+    if not key:
+        return False
+    now = time.time()
+    with _lock:
+        _sync_cache_scope()
+        if not any(m == key and until > now for (_aid, m), until in _model_block.items()):
+            return False
+    pool = candidates(int(now))
     return bool(pool) and all(model_blocked(a['id'], model) for a in pool)
 
 
 def pick(exclude: set[int] | None = None, model: str | None = None, *,
          skip_v2_blocked: bool = False, sticky_key: str | None = None,
          prefer_sticky: bool = False, max_in_flight: int | None = None) -> dict | None:
+    global _flush_scheduled, _flush_gen
     exclude = exclude or set()
     limit = config.XHX_MAX_IN_FLIGHT
     if max_in_flight is not None and max_in_flight > 0:
         limit = min(limit, max_in_flight) if limit > 0 else max_in_flight
     now_f = time.time()
+    now = int(now_f)
+    has_loop = False
+    try:
+        asyncio.get_running_loop()
+        has_loop = True
+    except RuntimeError:
+        has_loop = False
+
+    schedule_info: tuple[int, str] | None = None
     with _lock:
         _sync_cache_scope()
-        pool = [a for a in candidates(int(now_f))
-                if a['id'] not in exclude and not model_blocked(a['id'], model)]
+        rows = _load_candidates_locked()
+        pool = [a for a in rows
+                if health(a, now) == 'ok' and a['id'] not in exclude
+                and not model_blocked(a['id'], model)]
         if skip_v2_blocked:
             pool = [a for a in pool if not _v2_blocked_unlocked(a.get('uid'), now_f)]
         if limit > 0:
@@ -396,11 +528,27 @@ def pick(exclude: set[int] | None = None, model: str | None = None, *,
                     _sticky_conv.pop(k, None)
                 while len(_sticky_conv) > STICKY_MAX:
                     _sticky_conv.pop(next(iter(_sticky_conv)), None)
+        chosen['last_used_at'] = now
+        prev_ts, prev_cnt = _pending_usage.get(chosen['id'], (0, 0))
+        _pending_usage[chosen['id']] = (max(prev_ts, now), prev_cnt + 1)
         _in_flight[chosen['id']] = _in_flight.get(chosen['id'], 0) + 1
-    now = int(now_f)
-    db.execute('UPDATE xhx_accounts SET last_used_at = ?, requests = requests + 1 WHERE id = ?',
-               (now, chosen['id']))
-    return chosen
+        result = dict(chosen)
+        if has_loop and not _flush_scheduled:
+            _flush_scheduled = True
+            _flush_gen += 1
+            schedule_info = (_flush_gen, _cache_db_path)
+
+    if not has_loop:
+        flush_pending_usage()
+    elif schedule_info is not None:
+        try:
+            config.spawn_detached_task(_deferred_flush(*schedule_info))
+        except Exception:  # noqa: BLE001
+            with _lock:
+                if _flush_gen == schedule_info[0]:
+                    _flush_scheduled = False
+            flush_pending_usage()
+    return result
 
 
 # 一次调用结束（账号归还）时的回调：服务启动后由 xhxtasks 挂上 xhxbilling.schedule，

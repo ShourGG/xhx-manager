@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.2.12（2026-12-11）
+
+### 事件循环去阻塞与高并发 TPS / SQLite 写入深度优化
+- **全协议异步落库与抓包快路径短路**：新增 `gateway._arecord` 与 `gateway._acapture`（内置 `config.shield_cancel()` 保护与 `asyncio.to_thread` 下沉），`/v1/chat/completions`、`/v2/chat/completions`、`/v1/models`、`/v1/responses`、`/responses`、`/v1/messages` 与 `/api/playground/chat` 全部异步入口改为 `await _arecord(...)`；新增 `gateway._should_capture()` 快路径，在默认未开启 Trace Tap 抓包且未打桩时彻底跳过 `asyncio.to_thread` 调度与 `raw_stream.text()` 字符串拼接，消除请求收尾阶段的事件循环阻塞。
+- **SQLite 事务合并、嵌套保存点与 `settings` 强一致内存缓存**：`db.connect()` 显式启用 `timeout=10.0` 与 `PRAGMA busy_timeout=10000`；新增可重入 `db.transaction()` 与嵌套 `db.savepoint()`，将单次 `gateway._record` 原先最多 7 次独立提交合并为 **1 次原子提交**（同时保留日志与用量两段 savepoint 故障隔离，且达到清理阈值时将 `_prune_request_logs()` 推迟到提交后执行）；`keysvc.touch()` 将最多 4 条独立 `UPDATE api_keys` 合并为单条 SQL；`db.get_setting()` 引入基于 `(DB_PATH, id(conn), _settings_write_seq)` 失效的强一致内存缓存（返回独立 `json.loads` 对象防调用方污染，任意 `settings` 写 SQL 或连接切换立即失效）。
+- **账号池热路径缓存、无封禁 O(1) 短路与选号计数合并刷盘**：`xhxaccounts.model_unavailable_everywhere()` 在无有效模型封禁时 0 SQL 内存短路；基于 `_accounts_write_seq` 维护强一致候选号池内存缓存，异步事件循环下 `pick()` 原地更新 LRU 时间戳并在内存累积 `requests` 计数，以 2 秒窗口批量合并刷入 SQLite（同步环境、`all_raw()`/`get()`/`get_by_uid()`/`delete()` 与应用停机 `lifespan` 均自动即时排空，零丢账且任何原生 `xhx_accounts` 写 SQL 立即刷新缓存）。
+- **`v1` 合成流分批收敛与 `httpcore` 连接池参数调优**：将 `XHX_SYNTH_PACE_MS` 默认值调整为 `2ms` 并新增 `XHX_SYNTH_MAX_BATCHES`（默认 `3` 批），在保持多 TCP 包流式形态、避免下游 single-chunk 质检误判的同时将主循环重排队次数降低 70%+；收敛出站连接池默认参数为 `XHX_KEEPALIVE=45`、`XHX_POOL_MAX_CONNECTIONS=520`、`XHX_POOL_MAX_KEEPALIVE=64`。
+
 ## v1.2.11（2026-12-11）
 
 ### 透出官方隐藏模型与面板模型中心展示修复

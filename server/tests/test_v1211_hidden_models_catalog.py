@@ -164,7 +164,7 @@ class _TempEnvTest(unittest.TestCase):
 
 class HiddenModelsCatalogTest(_TempEnvTest):
     def test_config_defaults_and_xhx_model_catalog_hidden_and_defaults(self) -> None:
-        self.assertEqual(config.APP_VERSION, '1.2.11')
+        self.assertEqual(config.APP_VERSION, '1.2.12')
         self.assertTrue(config.XHX_INCLUDE_HIDDEN_MODELS)
 
         raw = _sample_upstream_catalog()

@@ -781,23 +781,25 @@ def touch(key: dict, ip: str, tokens: int = 0, credit: float | None = None) -> N
     没返回该字段（本版本之前的上游、或非计费端点）——**不计入而不是按 0 记**，
     与 request_logs.credit、usage_daily.credit 的口径一致。
     """
+    now = int(time.time())
     db.execute(
         'INSERT OR IGNORE INTO api_key_ips(key_id, ip, first_seen) VALUES(?, ?, ?)',
-        (key['id'], ip, int(time.time())),
+        (key['id'], ip, now),
     )
-    db.execute('UPDATE api_keys SET last_used_at = ? WHERE id = ?', (int(time.time()), key['id']))
+    sets = ['last_used_at = ?']
+    params: list[object] = [now]
     if tokens:
-        db.execute('UPDATE api_keys SET used_tokens = used_tokens + ? WHERE id = ?', (tokens, key['id']))
         # 每日已用：记账日是今天就累加，否则从本次开始重新计（跨天自动归零）。
         # 单条 UPDATE 完成判断与累加，并发请求不会互相覆盖。
         today = db.day_of()
-        db.execute(
-            'UPDATE api_keys SET '
-            '  daily_used_tokens = CASE WHEN daily_used_day = ? '
-            '    THEN daily_used_tokens + ? ELSE ? END, '
-            '  daily_used_day = ? '
-            'WHERE id = ?',
-            (today, tokens, tokens, today, key['id']))
+        sets.append('used_tokens = used_tokens + ?')
+        sets.append(
+            'daily_used_tokens = CASE WHEN daily_used_day = ? '
+            'THEN daily_used_tokens + ? ELSE ? END'
+        )
+        sets.append('daily_used_day = ?')
+        params.extend((tokens, today, tokens, tokens, today))
     if credit:
-        db.execute('UPDATE api_keys SET used_credit = used_credit + ? WHERE id = ?',
-                   (float(credit), key['id']))
+        sets.append('used_credit = used_credit + ?')
+        params.append(float(credit))
+    db.execute(f"UPDATE api_keys SET {', '.join(sets)} WHERE id = ?", (*params, key['id']))

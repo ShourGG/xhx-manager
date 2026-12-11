@@ -1032,8 +1032,8 @@ async def messages(request: Request):
     try:
         payload = to_openai_request(body)
     except Exception as exc:  # noqa: BLE001
-        gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+        await gateway._arecord(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
+                               account_expected=False)
         return _err(f'请求转换失败：{exc}')
 
     # 思考档位（issue #319）：客户端选了档位，日志里却一直是「—」，因为只有
@@ -1054,8 +1054,8 @@ async def messages(request: Request):
     try:
         upstream = upstreamsvc.resolve_for_key(key)
     except upstreamsvc.UpstreamUnavailable as exc:
-        gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+        await gateway._arecord(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
+                               account_expected=False)
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
         return _err(str(exc), 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
@@ -1083,7 +1083,7 @@ async def messages(request: Request):
                 data = None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
-            gateway._record(
+            await gateway._arecord(
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
@@ -1101,15 +1101,16 @@ async def messages(request: Request):
                         thinking=want_thinking)
                 except Exception:  # noqa: BLE001 - 翻译失败不该影响抓包
                     client_doc = None
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/messages', protocol='anthropic',
-                status=resp.status_code, latency_ms=latency, stream=False,
-                payload=data, usage=usage,
-                error=None if resp.status_code < 400 else str(data)[:500],
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_doc,
-            )
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/messages', protocol='anthropic',
+                    status=resp.status_code, latency_ms=latency, stream=False,
+                    payload=data, usage=usage,
+                    error=None if resp.status_code < 400 else str(data)[:500],
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_doc,
+                )
             if resp.status_code >= 400:
                 msg = ''
                 err_type = 'invalid_request_error' if resp.status_code in (400, 422) else 'api_error'
@@ -1130,14 +1131,15 @@ async def messages(request: Request):
                                     model, thinking=want_thinking))
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
-                            account_expected=gateway._account_expected_after_error(exc))
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/messages', protocol='anthropic', status=502,
-                latency_ms=latency, stream=False, error=str(exc),
-                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            await gateway._arecord(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+                                   account_expected=gateway._account_expected_after_error(exc))
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/messages', protocol='anthropic', status=502,
+                    latency_ms=latency, stream=False, error=str(exc),
+                    upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+                )
             return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
@@ -1149,8 +1151,8 @@ async def messages(request: Request):
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
-                        account_expected=gateway._account_expected_after_error(exc))
+        await gateway._arecord(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+                               account_expected=gateway._account_expected_after_error(exc))
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     upstream_closed = False
@@ -1338,21 +1340,22 @@ async def messages(request: Request):
         finally:
             await _close_upstream()
             latency = int((time.time() - started) * 1000)
-            gateway._record(
+            await gateway._arecord(
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                 effort=effort,
             )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/messages', protocol='anthropic', status=status_code,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_stream.text() or None,
-            )
+            if gateway._should_capture():
+                await gateway._acapture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/messages', protocol='anthropic', status=status_code,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_stream.text() or None,
+                )
 
     try:
         return gateway.GuardedStreamingResponse(

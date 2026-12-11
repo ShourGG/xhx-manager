@@ -43,7 +43,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v in ('1', 'true', 'yes', 'on')
 
 
-APP_VERSION = '1.2.11'
+APP_VERSION = '1.2.12'
 GITHUB_REPO = _env('XHX_GITHUB_REPO', 'ShourGG/xhx-manager')
 GITHUB_API_BASE = _env('XHX_GITHUB_API_BASE', 'https://api.github.com')
 GIT_SHA = _env('XHX_GIT_SHA', '')
@@ -81,7 +81,9 @@ XHX_AUTO_STREAM_MODELS = _env('XHX_AUTO_STREAM_MODELS', '')
 # 让下游负载均衡/重试池可正常换路重试，而不是收到 200 空流。
 XHX_SYNTH_COMMIT_AFTER = max(5, _env_int('XHX_SYNTH_COMMIT_AFTER', 45))
 # v1 合成流分批异步 flush 间隔（毫秒，0 = 不等待）：让 Uvicorn/反代分多个独立 TCP 包渐进下发，消除单包突发特征。
-XHX_SYNTH_PACE_MS = max(0, _env_int('XHX_SYNTH_PACE_MS', 8))
+XHX_SYNTH_PACE_MS = max(0, _env_int('XHX_SYNTH_PACE_MS', 2))
+# v1 合成流中间帧最大分批异步 sleep 次数（默认 3 批）：保持多 TCP 包流式下发，同时大幅减少高并发下的主循环重排队开销。
+XHX_SYNTH_MAX_BATCHES = max(1, _env_int('XHX_SYNTH_MAX_BATCHES', 3))
 # 对话请求的读超时（秒）。思考型模型在 v1 非流式下要等整段生成完才返回，给足余量。
 XHX_CHAT_TIMEOUT = max(30, _env_int('XHX_CHAT_TIMEOUT', 600))
 # llm/v2 原生 SSE 流的单帧读超时（秒）：收到任意字节都会刷新，避免跨境死连接白挂 600 秒。
@@ -142,9 +144,9 @@ XHX_BATCH_CONCURRENCY = max(1, _env_int('XHX_BATCH_CONCURRENCY', 4))
 # 出站连接空闲多久后关闭（秒）。httpx 默认 5 秒：Codex 这类客户端两轮之间常隔十几秒
 # （跑工具、等人输入），连接一断下一轮就要重新握手、拥塞窗口从头涨——跨境线路上
 # 每轮多花约 0.5 秒。留久一点让下一轮直接复用热连接。
-XHX_KEEPALIVE = max(5, _env_int('XHX_KEEPALIVE', 180))
-XHX_POOL_MAX_CONNECTIONS = max(100, _env_int('XHX_POOL_MAX_CONNECTIONS', 500))
-XHX_POOL_MAX_KEEPALIVE = max(20, _env_int('XHX_POOL_MAX_KEEPALIVE', 150))
+XHX_KEEPALIVE = max(5, _env_int('XHX_KEEPALIVE', 45))
+XHX_POOL_MAX_CONNECTIONS = max(100, _env_int('XHX_POOL_MAX_CONNECTIONS', 520))
+XHX_POOL_MAX_KEEPALIVE = max(20, _env_int('XHX_POOL_MAX_KEEPALIVE', 64))
 TRUST_PROXY = _env('WB_TRUST_PROXY', '1') == '1'
 # 可信反向代理跳数：用于从 X-Forwarded-For 右侧取真实客户端 IP。
 # 前面直接是 1Panel/OpenResty 时保持 1；若还挂了 CDN 则设为 CDN+反代的层数。

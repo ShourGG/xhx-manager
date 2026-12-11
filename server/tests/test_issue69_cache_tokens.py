@@ -294,7 +294,7 @@ class EveryUsageReadingCallSiteHandsUsageOver(unittest.TestCase):
                     continue
                 fn = node.func
                 name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, 'id', '')
-                if name != '_record':
+                if name not in ('_record', '_arecord'):
                     continue
                 tokens = ast.unparse(node.args[5])
                 if 'usage' not in tokens and tokens not in derived:

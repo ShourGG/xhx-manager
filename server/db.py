@@ -1,6 +1,7 @@
 """SQLite 存储层：密钥、日志、用量、IP 规则与全局设置。"""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -9,7 +10,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import config
 
@@ -17,6 +18,12 @@ logger = logging.getLogger('workbuddy.db')
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
+_settings_write_seq: int = 0
+_accounts_write_seq: int = 0
+_settings_cache: dict[str, Any] = {}
+_settings_cache_key: tuple[str, int, int] = ('', 0, -1)
+_SETTINGS_MISSING = object()
+_tx_local = threading.local()
 
 
 def day_of(ts: int | float | None = None) -> str:
@@ -658,56 +665,62 @@ def _recover_interrupted_swap() -> None:
 
 
 def connect() -> sqlite3.Connection:
-    global _conn
+    global _conn, _settings_write_seq, _accounts_write_seq
     if _conn is None:
-        config.ensure_dirs()
-        # 上次替换在「旧库改名 → 新库就位」之间崩溃时，正式库文件不存在，
-        # 最后一份完整数据在 .swap-old。这里必须先恢复，否则 sqlite3.connect
-        # 会新建一个空库，原数据静默留在残骸里（安全审查 2026-11-28）。
-        _recover_interrupted_swap()
-        try:
-            _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False)
-            _conn.row_factory = sqlite3.Row
-            _conn.execute('PRAGMA journal_mode=WAL')
-            _conn.execute('PRAGMA synchronous=NORMAL')
-            # WAL 单文件上限（issue #492）：大 DELETE 后不会自动缩文件，但 checkpoint
-            # 时超过这个上限的 `-wal` 会被截断，避免长期运行后伴生文件无限增长。
-            # 用拼接而不是参数绑定：SQLite 的 PRAGMA 不接受占位符；此处值来自
-            # config 的整数解析，不可能是外部字符串。
-            _conn.execute(f'PRAGMA journal_size_limit={int(config.JOURNAL_SIZE_LIMIT)}')
-            _conn.executescript(SCHEMA)
-            _migrate(_conn)
-            _conn.execute(
-                'CREATE INDEX IF NOT EXISTS idx_logs_unsettled '
-                'ON request_logs(ts) WHERE credit IS NULL AND status = 200'
-            )
-        except sqlite3.OperationalError as exc:
-            # 失败时不要留下半开的连接：否则后续调用会拿到一个不能用的 _conn，
-            # 报出更莫名的错误（例如「attempt to write a readonly database」）
-            if _conn is not None:
+        with _lock:
+            if _conn is None:
+                config.ensure_dirs()
+                # 上次替换在「旧库改名 → 新库就位」之间崩溃时，正式库文件不存在，
+                # 最后一份完整数据在 .swap-old。这里必须先恢复，否则 sqlite3.connect
+                # 会新建一个空库，原数据静默留在残骸里（安全审查 2026-11-28）。
+                _recover_interrupted_swap()
                 try:
-                    _conn.close()
-                except Exception:  # noqa: BLE001
+                    _conn = sqlite3.connect(str(config.DB_PATH), timeout=10.0, check_same_thread=False)
+                    _conn.row_factory = sqlite3.Row
+                    _conn.execute('PRAGMA busy_timeout=10000')
+                    _conn.execute('PRAGMA journal_mode=WAL')
+                    _conn.execute('PRAGMA synchronous=NORMAL')
+                    # WAL 单文件上限（issue #492）：大 DELETE 后不会自动缩文件，但 checkpoint
+                    # 时超过这个上限的 `-wal` 会被截断，避免长期运行后伴生文件无限增长。
+                    # 用拼接而不是参数绑定：SQLite 的 PRAGMA 不接受占位符；此处值来自
+                    # config 的整数解析，不可能是外部字符串。
+                    _conn.execute(f'PRAGMA journal_size_limit={int(config.JOURNAL_SIZE_LIMIT)}')
+                    _conn.executescript(SCHEMA)
+                    _migrate(_conn)
+                    _conn.execute(
+                        'CREATE INDEX IF NOT EXISTS idx_logs_unsettled '
+                        'ON request_logs(ts) WHERE credit IS NULL AND status = 200'
+                    )
+                except sqlite3.OperationalError as exc:
+                    # 失败时不要留下半开的连接：否则后续调用会拿到一个不能用的 _conn，
+                    # 报出更莫名的错误（例如「attempt to write a readonly database」）
+                    if _conn is not None:
+                        try:
+                            _conn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _conn = None
+                    raise RuntimeError(_explain_db_open_failure(exc)) from exc
+                _conn.commit()
+                _settings_write_seq += 1
+                _accounts_write_seq += 1
+                _settings_cache.clear()
+                # 建表之后再收紧权限：库文件此刻才确定存在，WAL 伴生文件也在初始化后出现
+                _restrict_db_permissions()
+                # 升级兜底：usage_hourly 是后加的表，存量库升级后它是空的 —— 用户点开
+                # 「今日」趋势图会是一片空白，而卡片数字明明有值。用请求日志补一次今天
+                # （幂等、只补今天、失败不影响启动）。
+                ensure_hourly_today()
+                # 启动时也清一次侧表：低流量部署可能很久攒不够触发周期清理的写入量。
+                _prune_side_tables()
+                # 新库已确认可打开：上一次替换留下的 .swap-old 只是没删掉的旧副本。
+                # 放在所有初始化成功之后才删——中途失败时它还是唯一的回滚副本。
+                try:
+                    Path(str(config.DB_PATH) + '.swap-old').unlink()
+                except FileNotFoundError:
                     pass
-                _conn = None
-            raise RuntimeError(_explain_db_open_failure(exc)) from exc
-        _conn.commit()
-        # 建表之后再收紧权限：库文件此刻才确定存在，WAL 伴生文件也在初始化后出现
-        _restrict_db_permissions()
-        # 升级兜底：usage_hourly 是后加的表，存量库升级后它是空的 —— 用户点开
-        # 「今日」趋势图会是一片空白，而卡片数字明明有值。用请求日志补一次今天
-        # （幂等、只补今天、失败不影响启动）。
-        ensure_hourly_today()
-        # 启动时也清一次侧表：低流量部署可能很久攒不够触发周期清理的写入量。
-        _prune_side_tables()
-        # 新库已确认可打开：上一次替换留下的 .swap-old 只是没删掉的旧副本。
-        # 放在所有初始化成功之后才删——中途失败时它还是唯一的回滚副本。
-        try:
-            Path(str(config.DB_PATH) + '.swap-old').unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+                except OSError:
+                    pass
     return _conn
 
 
@@ -717,8 +730,11 @@ def _close_connection_locked() -> None:
     先做一次 TRUNCATE checkpoint：WAL 模式下未合并的页还在 `-wal` 里，只 close
     不 checkpoint 的话，随后删除伴生文件会连带丢掉最后那批已提交的数据。
     """
-    global _conn
+    global _conn, _settings_write_seq, _accounts_write_seq
     conn, _conn = _conn, None
+    _settings_write_seq += 1
+    _accounts_write_seq += 1
+    _settings_cache.clear()
     if conn is None:
         return
     try:
@@ -1100,6 +1116,97 @@ def _rebuild_usage_daily_pk(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _bump_table_seq_locked(sql: str) -> None:
+    global _settings_write_seq, _accounts_write_seq
+    low = (sql or '').lower()
+    if 'settings' in low:
+        _settings_write_seq += 1
+        _settings_cache.clear()
+    if 'xhx_accounts' in low:
+        _accounts_write_seq += 1
+
+
+def _in_tx() -> bool:
+    return int(getattr(_tx_local, 'depth', 0)) > 0
+
+
+@contextlib.contextmanager
+def transaction():
+    """可重入批量事务：合并同一线程内的多次写操作为单次 SQLite 提交。"""
+    global _settings_write_seq, _accounts_write_seq
+    callbacks: list[Callable[[], None]] = []
+    with _lock:
+        conn = connect()
+        depth = int(getattr(_tx_local, 'depth', 0))
+        if depth > 0:
+            _tx_local.depth = depth + 1
+            try:
+                yield conn
+            finally:
+                _tx_local.depth = depth
+            return
+        _tx_local.depth = 1
+        _tx_local.post_commit = []
+        committed = False
+        try:
+            if not getattr(conn, 'in_transaction', False):
+                conn.execute('BEGIN')
+            yield conn
+            conn.commit()
+            committed = True
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            _settings_write_seq += 1
+            _accounts_write_seq += 1
+            _settings_cache.clear()
+            raise
+        finally:
+            callbacks = list(getattr(_tx_local, 'post_commit', ()) or ()) if committed else []
+            _tx_local.depth = 0
+            _tx_local.post_commit = []
+    for cb in callbacks:
+        try:
+            cb()
+        except Exception:  # noqa: BLE001
+            logger.warning('事务提交后回调执行失败（不影响已提交数据）', exc_info=True)
+
+
+@contextlib.contextmanager
+def savepoint():
+    """嵌套保存点：在已有事务内隔离局部错误回滚，不在事务内时自动退化为 transaction()。"""
+    global _settings_write_seq, _accounts_write_seq
+    if not _in_tx():
+        with transaction() as conn:
+            yield conn
+        return
+    with _lock:
+        conn = connect()
+        sp_seq = int(getattr(_tx_local, 'sp_seq', 0)) + 1
+        _tx_local.sp_seq = sp_seq
+        sp_name = f'sp_{sp_seq}'
+        conn.execute(f'SAVEPOINT {sp_name}')
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+            except sqlite3.Error:
+                pass
+            try:
+                conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+            except sqlite3.Error:
+                pass
+            _settings_write_seq += 1
+            _accounts_write_seq += 1
+            _settings_cache.clear()
+            raise
+        else:
+            conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+
+
 def query(sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
     with _lock:
         return list(connect().execute(sql, tuple(args)).fetchall())
@@ -1113,44 +1220,66 @@ def query_one(sql: str, args: Iterable[Any] = ()) -> sqlite3.Row | None:
 def execute(sql: str, args: Iterable[Any] = ()) -> int:
     with _lock:
         conn = connect()
+        in_tx = _in_tx()
         try:
             cur = conn.execute(sql, tuple(args))
         except Exception:
-            # 失败必须回滚：sqlite3 在 execute 抛错时**不会**自动结束隐式事务，
-            # 连接上会留着写锁 —— 之后所有写操作都变成 "database is locked"
-            # （实测：一个 UNIQUE 冲突就能让整个进程的后续写入卡死）。
-            # 这条是既有缺陷，唯一索引只是让它变得容易复现。
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+            if not in_tx:
+                # 失败必须回滚：sqlite3 在 execute 抛错时**不会**自动结束隐式事务，
+                # 连接上会留着写锁 —— 之后所有写操作都变成 "database is locked"
+                # （实测：一个 UNIQUE 冲突就能让整个进程的后续写入卡死）。
+                # 这条是既有缺陷，唯一索引只是让它变得容易复现。
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
-        conn.commit()
+        _bump_table_seq_locked(sql)
+        if not in_tx:
+            conn.commit()
         return int(cur.lastrowid or 0)
 
 
 def executemany(sql: str, seq: Iterable[Iterable[Any]]) -> None:
     with _lock:
         conn = connect()
+        in_tx = _in_tx()
         try:
             conn.executemany(sql, [tuple(x) for x in seq])
         except Exception:
-            # 同 execute：失败不回滚会让写锁挂在连接上
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+            if not in_tx:
+                # 同 execute：失败不回滚会让写锁挂在连接上
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
-        conn.commit()
+        _bump_table_seq_locked(sql)
+        if not in_tx:
+            conn.commit()
 
 
 # ── settings ─────────────────────────────────────────────
 def get_setting(key: str, default: Any = None) -> Any:
-    row = query_one('SELECT value FROM settings WHERE key = ?', (key,))
-    if not row:
+    global _settings_cache_key
+    with _lock:
+        conn = connect()
+        cache_key = (str(config.DB_PATH), id(conn), _settings_write_seq)
+        if cache_key != _settings_cache_key:
+            _settings_cache.clear()
+            _settings_cache_key = cache_key
+        raw = _settings_cache.get(key)
+        if raw is None:
+            row = conn.execute('SELECT value FROM settings WHERE key = ?', (key,)).fetchone()
+            if not row:
+                _settings_cache[key] = _SETTINGS_MISSING
+                return default
+            raw = row['value']
+            _settings_cache[key] = _SETTINGS_MISSING if raw is None else raw
+    if raw is _SETTINGS_MISSING:
         return default
     try:
-        return json.loads(row['value'])
+        return json.loads(raw)
     except Exception:
         return default
 
@@ -1566,7 +1695,14 @@ def add_request_log(**fields: object) -> None:
     _request_log_writes += 1
     if _request_log_writes >= _REQUEST_LOG_CHECK_EVERY:
         _request_log_writes = 0
-        _prune_request_logs()
+        if _in_tx():
+            post_commit = getattr(_tx_local, 'post_commit', None)
+            if isinstance(post_commit, list):
+                post_commit.append(_prune_request_logs)
+            else:
+                _prune_request_logs()
+        else:
+            _prune_request_logs()
 
 
 # 账号回填的匹配窗口（秒）。
