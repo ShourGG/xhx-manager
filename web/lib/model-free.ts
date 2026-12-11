@@ -25,14 +25,23 @@ const FREE_TAG_MARK = '免费';
 /** id 后缀约定：`hy4flash-free`、`glm-4-free` 这类。 */
 const FREE_ID_SUFFIX = /-free$/i;
 
+/** 零倍率原文：`x0`、`x0.0`、`X0.00` 等（严防把 `x0.2` / `x0.25` 误判为免费）。 */
+const FREE_CREDITS = /^x0(?:\.0+)?$/i;
+
 /**
  * 该模型是否属于「限时免费」。
  *
  * 接受最小形状而不是完整 `CatalogModel`：测试与将来别处复用都不必凑齐
  * 十几个字段，也让这个模块不依赖目录结构。
  */
-export function isFreeModel(model: Pick<CatalogModel, 'id' | 'tags'> | null | undefined): boolean {
+export function isFreeModel(
+  model: Pick<CatalogModel, 'id' | 'tags' | 'billing_status' | 'credits'> | null | undefined,
+): boolean {
   if (!model) return false;
+  if (model.billing_status === 'limited_free') return true;
+  if (typeof model.credits === 'string' && FREE_CREDITS.test(model.credits.trim())) {
+    return true;
+  }
   const tags = model.tags;
   if (Array.isArray(tags) && tags.some((tag) => typeof tag === 'string' && tag.includes(FREE_TAG_MARK))) {
     return true;

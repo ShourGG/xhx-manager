@@ -1023,6 +1023,13 @@
     "seriesHunyuan": "Tencent Hunyuan",
     "seriesAuto": "자동 선택",
     "seriesOther": "기타",
+    "seriesSenseNova": "SenseNova",
+    "seriesQwen": "Qwen",
+    "seriesRaccoon": "Raccoon",
+    "hidden": "숨김",
+    "hiddenTitle": "상위 카탈로그에서 숨김(visible=false)으로 표시되지만 직접 호출 가능합니다",
+    "hiddenCountHint": "숨김 {n}개 포함",
+    "free": "기간 한정 무료",
     "sourceTencent": "Tencent 모델 API(표시 이름과 추론 단계 포함)",
     "sourceUpstream": "업스트림 /v1/models(표시 이름 없음, 추론 단계는 업스트림 값)",
     "sourceNone": "사용 가능한 모델 데이터 출처가 없습니다"

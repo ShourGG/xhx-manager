@@ -90,7 +90,7 @@ class _TempEnvTest(unittest.TestCase):
 
 class ConfigDefaultsAndV2InFlightTest(_TempEnvTest):
     def test_version_and_browser_user_agent_defaults(self) -> None:
-        self.assertEqual(config.APP_VERSION, '1.2.10')
+        self.assertEqual(config.APP_VERSION, '1.2.11')
         self.assertEqual(
             config.XHX_USER_AGENT,
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '

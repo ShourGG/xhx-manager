@@ -30,6 +30,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import {modelApi} from '@/lib/api';
+import {isFreeModel} from '@/lib/model-free';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useRealm} from '@/lib/realm-context';
 import {notify} from '@/lib/toast';
@@ -53,10 +54,13 @@ function fmtCtx(n: number): string {
  * 键是后端 modelcatalog 推导出的系列名，属固定的闭集。
  */
 const SERIES_STYLE: Record<string, string> = {
+  '商汤 SenseNova': 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-400',
   '智谱 GLM': 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-400',
+  '通义千问 Qwen': 'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-400',
   DeepSeek: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-400',
   Kimi: 'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-400',
   MiniMax: 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400',
+  小浣熊: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
   腾讯混元: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-400',
   自动选择: 'border-border bg-muted text-muted-foreground',
 };
@@ -83,7 +87,10 @@ function SeriesBadge({series}: {series: string}) {
  * 未收录的系列（DeepSeek、Kimi 等本来就是英文品牌名）原样显示。
  */
 const SERIES_KEYS: Record<string, string> = {
+  '商汤 SenseNova': 'models.seriesSenseNova',
   '智谱 GLM': 'models.seriesGlm',
+  '通义千问 Qwen': 'models.seriesQwen',
+  小浣熊: 'models.seriesRaccoon',
   腾讯混元: 'models.seriesHunyuan',
   自动选择: 'models.seriesAuto',
   其他: 'models.seriesOther',
@@ -119,8 +126,8 @@ export default function ModelsPage() {
 
   const [q, setQ] = useState('');
   const [series, setSeries] = useState('all');
-  /** 能力筛选：全部 / 支持推理 / 大上下文 / 多模态 */
-  const [cap, setCap] = useState<'all' | 'reasoning' | 'large' | 'vision'>('all');
+  /** 能力筛选：全部 / 支持推理 / 大上下文 / 多模态 / 限时免费 / 隐藏 */
+  const [cap, setCap] = useState<'all' | 'reasoning' | 'large' | 'vision' | 'free' | 'hidden'>('all');
   /**
    * 排序：默认按原顺序；「积分倍率从低到高」用于挑省积分的模型。
    * 这是积分倍率最有用的用法——单看一行的倍率没概念，排一下才知道哪个最省。
@@ -192,7 +199,9 @@ export default function ModelsPage() {
       if (series !== 'all' && m.series !== series) return false;
       if (cap === 'reasoning' && m.efforts.length === 0) return false;
       if (cap === 'large' && (m.context_length || 0) < 131072) return false;
-      if (cap === 'vision' && m.native_modality !== 'multimodal') return false;
+      if (cap === 'vision' && !(m.native_modality === 'multimodal' || m.supports_images === true)) return false;
+      if (cap === 'free' && !isFreeModel(m)) return false;
+      if (cap === 'hidden' && !m.hidden) return false;
       if (!kw) return true;
       return (
         m.id.toLowerCase().includes(kw) ||
@@ -311,7 +320,12 @@ export default function ModelsPage() {
       {/* 统计卡 */}
       {summary && (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <StatCard icon={Boxes} label={t('models.available')} value={String(summary.total)} />
+          <StatCard
+            icon={Boxes}
+            label={t('models.available')}
+            value={String(summary.total)}
+            hint={summary.hidden ? t('models.hiddenCountHint', {n: summary.hidden}) : undefined}
+          />
           <StatCard
             icon={Brain}
             label={t('models.reasoning')}
@@ -380,6 +394,8 @@ export default function ModelsPage() {
                 ['reasoning', t('models.reasoning')],
                 ['large', t('models.largeContext')],
                 ['vision', t('models.vision')],
+                ['free', t('models.free')],
+                ['hidden', t('models.hidden')],
               ] as const
             ).map(([k, label]) => (
               <Button
@@ -484,10 +500,23 @@ export default function ModelsPage() {
                           {m.credits && (
                             <Badge
                               variant="secondary"
-                              className="rounded-md font-mono text-[10px]"
+                              className={cn(
+                                'rounded-md font-mono text-[10px]',
+                                isFreeModel(m) &&
+                                  'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                              )}
                               title={t('models.creditRatioTitle')}
                             >
-                              {m.credits}
+                              {m.billing_status_note ? `${m.credits} · ${m.billing_status_note}` : m.credits}
+                            </Badge>
+                          )}
+                          {m.hidden && (
+                            <Badge
+                              variant="secondary"
+                              className="rounded-md border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-400"
+                              title={t('models.hiddenTitle')}
+                            >
+                              {t('models.hidden')}
                             </Badge>
                           )}
                           {(

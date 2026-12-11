@@ -57,13 +57,39 @@ console.log('isFreeModel：脏输入不炸');
      'tags 里混了脏值仍能认出「免费」');
 }
 
+console.log('isFreeModel：billing_status 与 credits 零倍率判据（v1.2.11）');
+{
+  ok(isFreeModel({id: 'sn-sensenova-v6', tags: [], billing_status: 'limited_free'}) === true,
+     'billing_status=limited_free → 免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], billing_status: 'normal'}) === false,
+     'billing_status=normal → 不免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x0'}) === true,
+     'credits=x0 → 免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x0.0'}) === true,
+     'credits=x0.0 → 免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: ' X0.00 '}) === true,
+     'credits 含前后空格与大写 X0.00 → 免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x0.2'}) === false,
+     'credits=x0.2 绝不能误判为免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x0.25'}) === false,
+     'credits=x0.25 绝不能误判为免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x0.05'}) === false,
+     'credits=x0.05 绝不能误判为免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: 'x1'}) === false,
+     'credits=x1 → 不免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: ''}) === false,
+     'credits="" → 不免费');
+  ok(isFreeModel({id: 'sn-qwen', tags: [], credits: '0'}) === false,
+     'credits="0"（缺少 x 前缀）保守判为非免费');
+}
+
 console.log('isFreeModel：付费模型绝不能被误判');
 {
   const paid = [
-    {id: 'deepseek-v4.1-flash', tags: ['多模态']},
-    {id: 'glm-4.6', tags: ['长上下文']},
-    {id: 'kimi-k2', tags: []},
-    {id: 'gpt-5', tags: ['reasoning']},
+    {id: 'deepseek-v4.1-flash', tags: ['多模态'], credits: 'x0.2', billing_status: ''},
+    {id: 'glm-4.6', tags: ['长上下文'], credits: 'x0.25', billing_status: 'active'},
+    {id: 'kimi-k2', tags: [], credits: 'x1'},
+    {id: 'gpt-5', tags: ['reasoning'], credits: ''},
   ];
   ok(paid.every((m) => !isFreeModel(m)), '一组付费模型全部判为非免费');
 }

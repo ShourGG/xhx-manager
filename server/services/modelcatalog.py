@@ -72,10 +72,14 @@ def office_entry() -> dict:
         'credits': '',
         'billing_category': '',
         'billing_status': '',
+        'billing_status_note': '',
+        'hidden': False,
         'vendor': '小浣熊',
         'tags': ['office'],
         'is_default': False,
         'supports_images': False,
+        'native_modality': 'text',
+        'native_modality_source': 'office_v3',
         'image_input_conflict': False,
         'image_input_sources': {},
         'supports_reasoning': False,
@@ -98,9 +102,18 @@ def decorate(raw: dict) -> dict:
         if name and name not in efforts:
             efforts.append(name)
     default = _LEVEL_LABEL.get(str(thinking.get('default_level') or ''), '')
-    tags = [str(t) for t in (raw.get('tags') or []) if t]
+    is_hidden = raw.get('visible') is False
+    raw_tags = [str(t) for t in (raw.get('tags') or []) if t]
+    has_vision = 'vision' in raw_tags
     mult = raw.get('billing_effective_multiplier', raw.get('billing_multiplier'))
     credits = f'x{mult}' if mult not in (None, '') else ''
+    billing_status = str(raw.get('billing_status') or '')
+    is_free = (billing_status == 'limited_free') or (mult in (0, 0.0, '0') and not isinstance(mult, bool))
+    tag_set = set(raw_tags)
+    if is_free:
+        tag_set.add('限时免费')
+    if is_hidden:
+        tag_set.add('hidden')
     return {
         'id': mid,
         'name': str(raw.get('description') or raw.get('name') or mid),
@@ -112,17 +125,21 @@ def decorate(raw: dict) -> dict:
         'description': str(raw.get('display_description') or ''),
         'credits': credits,
         'billing_category': str(raw.get('billing_category') or ''),
-        'billing_status': str(raw.get('billing_status') or ''),
+        'billing_status': billing_status,
+        'billing_status_note': str(raw.get('billing_status_note') or ''),
+        'hidden': is_hidden,
         'vendor': series_of(mid),
-        'tags': sorted(set(tags)),
-        'is_default': False,
-        'supports_images': 'vision' in tags,
+        'tags': sorted(tag_set),
+        'is_default': bool(raw.get('is_default')),
+        'supports_images': has_vision,
+        'native_modality': 'multimodal' if has_vision else 'text',
+        'native_modality_source': 'xhx_model_catalog',
         'image_input_conflict': False,
-        'image_input_sources': {'xhx_tags': 'vision' in tags},
+        'image_input_sources': {'xhx_tags': has_vision},
         'supports_reasoning': bool(thinking.get('supported')),
         'reasoning_can_disable': bool(thinking.get('can_disable')),
         'supports_tool_call': True,
-        'only_reasoning': bool(thinking.get('supported')) and not thinking.get('can_disable'),
+        'only_reasoning': False,
         'reasoning_summary': '',
     }
 
@@ -162,6 +179,7 @@ async def _build() -> dict:
             continue
         models = [decorate(m) for m in items if m.get('model_name')]
         if models:
+            models.sort(key=lambda m: 1 if m.get('hidden') else 0)
             models.append(office_entry())
             return {'models': models, 'source': SOURCE,
                     'source_label': '小浣熊模型目录', 'via': xhxaccounts.label(acct),
@@ -209,4 +227,6 @@ def summarize(models: list[dict]) -> dict:
         'max_context': max_ctx,
         'series': series,
         'unique_ids': len(set(ids)),
+        'hidden': sum(1 for m in models if m.get('hidden')),
+        'free': sum(1 for m in models if m.get('billing_status') == 'limited_free' or m.get('credits') == 'x0'),
     }

@@ -411,14 +411,32 @@ def _grant_result(data: Any) -> dict:
 
 # ── 模型 ─────────────────────────────────────────────────────────────
 
-async def model_catalog(token: str) -> list[dict]:
-    """可见模型清单（原始字段）。"""
+async def model_catalog(token: str, *, include_hidden: bool | None = None) -> list[dict]:
+    """模型清单（原始字段；默认按 XHX_INCLUDE_HIDDEN_MODELS 决定是否保留 visible=false 隐藏模型）。"""
+    include = config.XHX_INCLUDE_HIDDEN_MODELS if include_hidden is None else bool(include_hidden)
     data = await _call('GET', PATH_CATALOG, token=token)
     out: list[dict] = []
     for cat in ((data or {}).get('categories') or []) if isinstance(data, dict) else []:
+        if not isinstance(cat, dict):
+            continue
+        defaults: set[str] = set()
+        dm = cat.get('default_model')
+        if isinstance(dm, str) and dm.strip():
+            defaults.add(dm.strip())
+        dms = cat.get('default_models')
+        if isinstance(dms, dict):
+            for v in dms.values():
+                if isinstance(v, str) and v.strip():
+                    defaults.add(v.strip())
         for m in cat.get('models') or []:
-            if isinstance(m, dict) and m.get('visible') is not False and m.get('model_name'):
-                out.append(m)
+            if not (isinstance(m, dict) and m.get('model_name')):
+                continue
+            if not include and m.get('visible') is False:
+                continue
+            item = dict(m)
+            if item['model_name'] in defaults:
+                item['is_default'] = True
+            out.append(item)
     return out
 
 

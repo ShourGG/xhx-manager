@@ -240,6 +240,14 @@ export interface CatalogModel {
    * **仅展示**，不参与选号（与上游口径一致）。空串 = 未提供。
    */
   credits?: string;
+  /** 上游计费分类（如 standard / free）；空串 = 未提供 */
+  billing_category?: string;
+  /** 上游计费状态（如 limited_free）；空串 = 未提供 */
+  billing_status?: string;
+  /** 上游计费/促销说明（如限免截止日期等）；空串 = 未提供 */
+  billing_status_note?: string;
+  /** 上游目录中是否标记为隐藏（visible=false） */
+  hidden?: boolean;
   /** 厂商标识（如 volc / deepseek）；空串 = 未提供 */
   vendor?: string;
   /** 模型标签（含 badge:限时免费 等） */
@@ -247,6 +255,8 @@ export interface CatalogModel {
   /** 是否默认模型 */
   is_default?: boolean;
   supports_reasoning?: boolean;
+  /** 思考模式是否允许关闭 */
+  reasoning_can_disable?: boolean;
   supports_tool_call?: boolean;
   /** 纯推理模型（不产出正文，只出思维链） */
   only_reasoning?: boolean;
@@ -276,6 +286,10 @@ export interface CatalogSummary {
   /** 涉及系列 */
   series: string[];
   unique_ids: number;
+  /** 上游隐藏模型数（visible=false） */
+  hidden?: number;
+  /** 限时免费 / x0 倍率模型数 */
+  free?: number;
 }
 
 /**
